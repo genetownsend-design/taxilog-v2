@@ -16,7 +16,7 @@ export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh}"
 PROJECT=${PROJECT:-taxi-log-app-494917}
 REGION=${REGION:-us-central1}
 SERVICE=${SERVICE:-taxilog-v2}
-IMAGE=${IMAGE:-us-central1-docker.pkg.dev/$PROJECT/taxilog-v2/app}
+IMAGE=${IMAGE:-us-central1-docker.pkg.dev/$PROJECT/taxilog/app-v2}
 TAG=next
 
 ASSUME_YES=0
