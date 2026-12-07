@@ -180,9 +180,9 @@ def test_ai_settings_provider_switching():
 def test_ai_model_names():
     # Gemini models
     _write_ai_settings({"provider": "gemini", "gemini_api_key_encrypted": _encrypt_key("k")})
-    assert _get_active_model_name("quick_entry") == "gemini-2.5-flash"
-    assert _get_active_model_name("ask") == "gemini-2.5-pro"
-    assert _get_active_model_name("debrief") == "gemini-2.5-pro"
+    assert _get_active_model_name("quick_entry") == "gemini-3.5-flash-lite"
+    assert _get_active_model_name("ask") == "gemini-3.8-flash"
+    assert _get_active_model_name("debrief") == "gemini-3.8-flash"
 
     # Claude models
     _write_ai_settings({"provider": "claude", "claude_api_key_encrypted": _encrypt_key("k")})
@@ -298,7 +298,7 @@ def test_test_ai_connection_gemini_mocked():
 
         res = check_ai_conn("gemini", api_key="AIzaSyMocked")
         assert res["ok"] is True
-        assert "Connection verified successfully with gemini-2.5-flash" in res["message"]
+        assert "Connection verified successfully with gemini-3.5-flash-lite" in res["message"]
 
 
 def test_test_ai_connection_claude_mocked():
@@ -345,17 +345,17 @@ def test_ask_ai_routes_to_gemini():
     with patch("main.ask_gemini") as mock_gem:
         mock_gem.return_value = "Gemini answer"
 
-        # Quick Entry uses flash
+        # Quick Entry uses flash-lite
         res = ask_ai("Sys", "Note", task="quick_entry")
         assert res == "Gemini answer"
         mock_gem.assert_called_with(system="Sys", user_content="Note", max_tokens=1500,
-                                    model="gemini-2.5-flash", output_schema=None)
+                                    model="gemini-3.5-flash-lite", output_schema=None)
 
-        # General / Ask uses pro
+        # General / Ask uses flash
         res2 = ask_ai("Sys", "Question", task="ask")
         assert res2 == "Gemini answer"
         mock_gem.assert_called_with(system="Sys", user_content="Question", max_tokens=1500,
-                                    model="gemini-2.5-pro", output_schema=None)
+                                    model="gemini-3.8-flash", output_schema=None)
 
 
 def test_ask_ai_routes_to_claude():
@@ -453,11 +453,11 @@ def test_debrief_api_gemini(client):
         assert resp.status_code == 200
         data = resp.json()
         assert data["debrief"] == "Great shift today with $60 gross."
-        assert data["model"] == "gemini-2.5-pro"
+        assert data["model"] == "gemini-3.8-flash"
         assert data["cached"] is False
 
-        # Second call should be cached with model gemini-2.5-pro
+        # Second call should be cached with model gemini-3.8-flash
         resp2 = client.get("/api/debrief?period=day")
         assert resp2.status_code == 200
         assert resp2.json()["cached"] is True
-        assert resp2.json()["model"] == "gemini-2.5-pro"
+        assert resp2.json()["model"] == "gemini-3.8-flash"

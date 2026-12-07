@@ -1039,7 +1039,7 @@ ADMIN_HTML = r"""{% extends "base.html" %}
 
         <div class="mt-4" style="border-top:1px solid var(--hairline);padding-top:14px">
           <div class="section-label">Google AI (Gemini)</div>
-          <p class="help-copy" style="margin-bottom:8px">Models: <code>gemini-2.5-flash</code> (Quick Entry), <code>gemini-2.5-pro</code> (Ask &amp; Debrief)</p>
+          <p class="help-copy" style="margin-bottom:8px">Models: <code>gemini-3.5-flash-lite</code> (Quick Entry), <code>gemini-3.8-flash</code> (Ask &amp; Debrief)</p>
           <div class="row-2">
             <div class="field-group">
               <label class="field-label">API Key Status</label>
@@ -2524,8 +2524,8 @@ _reset_tokens: dict[str, str] = {}
 
 _CLAUDE_MODEL       = "claude-sonnet-4-6"
 _PARSE_MODEL        = "claude-opus-5"
-_GEMINI_DEBRIEF_MOD = "gemini-2.5-pro"
-_GEMINI_PARSE_MOD   = "gemini-2.5-flash"
+_GEMINI_DEBRIEF_MOD = "gemini-3.8-flash"
+_GEMINI_PARSE_MOD   = "gemini-3.5-flash-lite"
 
 
 def _get_fernet() -> Fernet:
