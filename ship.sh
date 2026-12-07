@@ -12,6 +12,7 @@
 set -euo pipefail
 export PATH="$HOME/google-cloud-sdk/bin:$PATH"
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh}"
+git() { command git -c core.sshCommand=ssh "$@"; }
 
 PROJECT=${PROJECT:-taxi-log-app-494917}
 REGION=${REGION:-us-central1}
