@@ -7,6 +7,7 @@
 # separate GCS bucket so production is never touched.
 # ════════════════════════════════════════════════════════════════
 
+import base64
 import csv
 import hashlib
 import inspect as _inspect
@@ -23,6 +24,7 @@ from typing import Optional
 from urllib.parse import quote
 
 import bcrypt as _bcrypt_lib
+from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
@@ -39,6 +41,7 @@ PROFILE_F = DATA_DIR / "profile.json"
 EXPENSES_F = DATA_DIR / "expenses.json"
 SHIFTS_F = DATA_DIR / "shifts.json"
 DEBRIEFS_F = DATA_DIR / "debriefs.json"
+AI_SETTINGS_F = DATA_DIR / "ai_settings.json"
 
 DATA_DIR.mkdir(exist_ok=True)
 (BASE_DIR / "static" / "css").mkdir(parents=True, exist_ok=True)
@@ -620,7 +623,7 @@ DEBRIEF_HTML = r"""{% extends "base.html" %}
     </div>
     <div class="panel-body">
       {% if not ask_enabled %}
-      <p class="empty-msg">AI debrief is not configured. Set ANTHROPIC_API_KEY in Cloud Run to enable.</p>
+      <p class="empty-msg">AI debrief is not configured. Configure an AI provider (Claude or Gemini) in the Admin Dashboard to enable.</p>
       {% else %}
       <div class="debrief-periods">
         <button type="button" class="period-btn active" data-period="day" onclick="setPeriod(this)">Today</button>
@@ -1017,6 +1020,87 @@ ADMIN_HTML = r"""{% extends "base.html" %}
   </section>
 
   <section class="panel">
+    <div class="panel-header">
+      <div class="panel-title">AI Engine &amp; Provider Settings</div>
+      <span class="mono panel-hint">Active: <strong>{{ ai_provider|capitalize }}</strong></span>
+    </div>
+    <div class="panel-body">
+      <p class="help-copy">Configure the AI engine for Quick Entry parsing, Ask About Your Data, and Shift Debrief. API keys are encrypted at rest with Fernet and strictly excluded from fleet backups.</p>
+
+      <form action="/admin/ai-settings" method="post" id="aiSettingsForm">
+        <div class="field-group">
+          <label class="field-label">Active Provider</label>
+          <select name="provider" id="aiProviderSelect" class="field-input">
+            <option value="disabled" {% if ai_provider == 'disabled' %}selected{% endif %}>Disabled</option>
+            <option value="claude" {% if ai_provider == 'claude' %}selected{% endif %}>Anthropic Claude</option>
+            <option value="gemini" {% if ai_provider == 'gemini' %}selected{% endif %}>Google AI (Gemini)</option>
+          </select>
+        </div>
+
+        <div class="mt-4" style="border-top:1px solid var(--hairline);padding-top:14px">
+          <div class="section-label">Google AI (Gemini)</div>
+          <p class="help-copy" style="margin-bottom:8px">Models: <code>gemini-2.5-flash</code> (Quick Entry), <code>gemini-2.5-pro</code> (Ask &amp; Debrief)</p>
+          <div class="row-2">
+            <div class="field-group">
+              <label class="field-label">API Key Status</label>
+              <div class="mono" style="padding:6px 0">
+                {% if has_gemini_key %}
+                <span class="meta-pill" style="color:var(--cash);border-color:var(--cash)">Configured ({{ gemini_key_source }}: {{ gemini_key_masked }})</span>
+                {% else %}
+                <span class="meta-pill" style="color:var(--red);border-color:var(--red)">Not configured</span>
+                {% endif %}
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Paste / Update Key</label>
+              <input type="password" name="gemini_api_key" id="geminiApiKeyInput" class="field-input mono" placeholder="Paste Gemini API Key..." autocomplete="off">
+            </div>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="testAiConn('gemini')">Test Gemini Connection</button>
+            {% if has_gemini_key %}
+            <button type="submit" name="action" value="clear_gemini" class="btn btn-ghost btn-sm" onclick="return confirm('Clear stored Gemini API key?')">Clear Key</button>
+            {% endif %}
+            <span id="geminiTestStatus" class="mono" style="font-size:12px;margin-left:8px;align-self:center"></span>
+          </div>
+        </div>
+
+        <div class="mt-4" style="border-top:1px solid var(--hairline);padding-top:14px">
+          <div class="section-label">Anthropic Claude</div>
+          <p class="help-copy" style="margin-bottom:8px">Models: <code>claude-opus-5</code> (Quick Entry), <code>claude-sonnet-4-6</code> (Ask &amp; Debrief)</p>
+          <div class="row-2">
+            <div class="field-group">
+              <label class="field-label">API Key Status</label>
+              <div class="mono" style="padding:6px 0">
+                {% if has_claude_key %}
+                <span class="meta-pill" style="color:var(--cash);border-color:var(--cash)">Configured ({{ claude_key_source }}: {{ claude_key_masked }})</span>
+                {% else %}
+                <span class="meta-pill" style="color:var(--red);border-color:var(--red)">Not configured</span>
+                {% endif %}
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Paste / Update Key</label>
+              <input type="password" name="claude_api_key" id="claudeApiKeyInput" class="field-input mono" placeholder="Paste Claude API Key..." autocomplete="off">
+            </div>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="testAiConn('claude')">Test Claude Connection</button>
+            {% if has_claude_key %}
+            <button type="submit" name="action" value="clear_claude" class="btn btn-ghost btn-sm" onclick="return confirm('Clear stored Claude API key?')">Clear Key</button>
+            {% endif %}
+            <span id="claudeTestStatus" class="mono" style="font-size:12px;margin-left:8px;align-self:center"></span>
+          </div>
+        </div>
+
+        <div class="mt-4" style="border-top:1px solid var(--hairline);padding-top:14px">
+          <button type="submit" name="action" value="save" class="btn btn-asphalt">Save AI Settings</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="panel">
     <div class="panel-header"><div class="panel-title">Fleet Backup &amp; Production Import</div></div>
     <div class="panel-body">
       <p class="help-copy">Export or restore a complete fleet backup ZIP (users.json + every driver's folder). Compatible with production v1 fleet backups.</p>
@@ -1180,6 +1264,31 @@ async function restoreFleetBackup(){
   const r=await fetch('/api/admin/restore/all',{method:'POST',body:form});
   if(r.ok){ const d=await r.json(); showToast('Restored '+d.restored.length+' files'); setTimeout(()=>window.location.reload(),1200); }
   else{ const e=await r.json().catch(()=>({})); showToast(e.detail||'Restore failed'); }
+}
+async function testAiConn(provider){
+  const statusEl = document.getElementById(provider + 'TestStatus');
+  const inputEl = document.getElementById(provider + 'ApiKeyInput');
+  const enteredKey = inputEl ? inputEl.value.trim() : '';
+  statusEl.textContent = 'Testing connection...';
+  statusEl.style.color = 'var(--muted)';
+  try {
+    const res = await fetch('/api/admin/ai/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ provider: provider, api_key: enteredKey })
+    });
+    const data = await res.json();
+    if(res.ok && data.ok){
+      statusEl.textContent = '✓ ' + (data.message || 'Connected');
+      statusEl.style.color = 'var(--cash)';
+    } else {
+      statusEl.textContent = '✗ ' + (data.error || 'Connection failed');
+      statusEl.style.color = 'var(--red)';
+    }
+  } catch(err){
+    statusEl.textContent = '✗ Network error';
+    statusEl.style.color = 'var(--red)';
+  }
 }
 </script>
 {% endblock %}
@@ -2406,28 +2515,145 @@ _SECRET_KEY      = os.environ.get("SECRET_KEY", "dev-only-insecure-key")
 _ADMIN_SECRET    = os.environ.get("ADMIN_SECRET", "")
 _GOOGLE_MAPS_KEY = os.environ.get("GOOGLE_MAPS_KEY", "")
 _ANTHROPIC_KEY   = os.environ.get("ANTHROPIC_API_KEY", "")
+_GEMINI_KEY      = os.environ.get("GEMINI_API_KEY", "")
 _signer          = URLSafeTimedSerializer(_SECRET_KEY)
 _SESSION_MAX     = 86400 * 30
 _VIEW_MAX        = 3600 * 4
 _RESET_MAX       = 3600
 _reset_tokens: dict[str, str] = {}
 
-_CLAUDE_MODEL = "claude-sonnet-4-6"
-_PARSE_MODEL  = "claude-opus-5"
+_CLAUDE_MODEL       = "claude-sonnet-4-6"
+_PARSE_MODEL        = "claude-opus-5"
+_GEMINI_DEBRIEF_MOD = "gemini-2.5-pro"
+_GEMINI_PARSE_MOD   = "gemini-2.5-flash"
 
 
-class AskClaudeError(Exception):
-    """Raised when an Anthropic API request fails with a user-facing message."""
+def _get_fernet() -> Fernet:
+    key_env = os.environ.get("AI_FERNET_KEY") or os.environ.get("FERNET_KEY")
+    if key_env:
+        try:
+            return Fernet(key_env.encode() if isinstance(key_env, str) else key_env)
+        except Exception:
+            pass
+    derived = base64.urlsafe_b64encode(hashlib.sha256(_SECRET_KEY.encode()).digest())
+    return Fernet(derived)
+
+
+def _encrypt_key(raw_key: str) -> str:
+    raw_key = (raw_key or "").strip()
+    if not raw_key:
+        return ""
+    return _get_fernet().encrypt(raw_key.encode("utf-8")).decode("utf-8")
+
+
+def _decrypt_key(enc_key: str) -> str:
+    enc_key = (enc_key or "").strip()
+    if not enc_key:
+        return ""
+    try:
+        return _get_fernet().decrypt(enc_key.encode("utf-8")).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def _read_ai_settings() -> dict:
+    data = {}
+    if _GCS_BUCKET:
+        try:
+            blob = _gcs_client().bucket(_GCS_BUCKET).blob("ai_settings.json")
+            if blob.exists():
+                data = json.loads(blob.download_as_text())
+        except Exception:
+            data = {}
+    elif AI_SETTINGS_F.exists():
+        try:
+            with open(AI_SETTINGS_F) as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if "provider" not in data:
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            data["provider"] = "claude"
+        elif os.environ.get("GEMINI_API_KEY"):
+            data["provider"] = "gemini"
+        else:
+            data["provider"] = "disabled"
+    data.setdefault("claude_api_key_encrypted", "")
+    data.setdefault("gemini_api_key_encrypted", "")
+    return data
+
+
+def _write_ai_settings(settings: dict):
+    if _GCS_BUCKET:
+        blob = _gcs_client().bucket(_GCS_BUCKET).blob("ai_settings.json")
+        blob.upload_from_string(json.dumps(settings, indent=2, default=str), content_type="application/json")
+        return
+    with open(AI_SETTINGS_F, "w") as f:
+        json.dump(settings, f, indent=2, default=str)
+
+
+def _get_active_ai_provider() -> str:
+    settings = _read_ai_settings()
+    provider = str(settings.get("provider", "disabled")).lower().strip()
+    if provider in ("claude", "gemini"):
+        return provider
+    return "disabled"
+
+
+def _get_claude_api_key() -> str:
+    settings = _read_ai_settings()
+    enc = settings.get("claude_api_key_encrypted", "")
+    dec = _decrypt_key(enc)
+    if dec:
+        return dec
+    return os.environ.get("ANTHROPIC_API_KEY", "") or _ANTHROPIC_KEY
+
+
+def _get_gemini_api_key() -> str:
+    settings = _read_ai_settings()
+    enc = settings.get("gemini_api_key_encrypted", "")
+    dec = _decrypt_key(enc)
+    if dec:
+        return dec
+    return os.environ.get("GEMINI_API_KEY", "") or _GEMINI_KEY
+
+
+def _is_ai_enabled() -> bool:
+    provider = _get_active_ai_provider()
+    if provider == "claude":
+        return bool(_get_claude_api_key())
+    elif provider == "gemini":
+        return bool(_get_gemini_api_key())
+    return False
+
+
+def _get_active_model_name(task: str = "general") -> str:
+    provider = _get_active_ai_provider()
+    if provider == "gemini":
+        return _GEMINI_PARSE_MOD if task == "quick_entry" else _GEMINI_DEBRIEF_MOD
+    elif provider == "claude":
+        return _PARSE_MODEL if task == "quick_entry" else _CLAUDE_MODEL
+    return "none"
+
+
+class AIError(Exception):
+    """Raised when an AI request fails with a user-facing message."""
+
+
+AskClaudeError = AIError
 
 
 def ask_claude(system: str, user_content: str, max_tokens: int = 1500,
                model: Optional[str] = None, output_schema: Optional[dict] = None,
-               effort: Optional[str] = None) -> str:
-    if not _ANTHROPIC_KEY:
-        raise AskClaudeError("AI analysis not configured.")
+               effort: Optional[str] = None, api_key: Optional[str] = None) -> str:
+    key = api_key or _get_claude_api_key()
+    if not key:
+        raise AIError("AI analysis not configured: Anthropic API key missing.")
     import anthropic as _anthropic
     model = model or _CLAUDE_MODEL
-    client = _anthropic.Anthropic(api_key=_ANTHROPIC_KEY, timeout=60.0)
+    client = _anthropic.Anthropic(api_key=key, timeout=60.0)
     output_config = {}
     if output_schema:
         output_config["format"] = {"type": "json_schema", "schema": output_schema}
@@ -2445,25 +2671,141 @@ def ask_claude(system: str, user_content: str, max_tokens: int = 1500,
         if isinstance(getattr(e, "body", None), dict):
             detail = (e.body.get("error") or {}).get("message", "") or ""
         if "credit balance" in detail.lower():
-            raise AskClaudeError("AI request failed: Anthropic account is out of credits.")
-        raise AskClaudeError(f"AI request failed: {detail}" if detail else "AI request rejected (400).")
+            raise AIError("AI request failed: Anthropic account is out of credits.")
+        raise AIError(f"AI request failed: {detail}" if detail else "AI request rejected (400).")
     except _anthropic.AuthenticationError:
-        raise AskClaudeError("AI request failed: invalid ANTHROPIC_API_KEY.")
+        raise AIError("AI request failed: invalid ANTHROPIC_API_KEY.")
     except _anthropic.APITimeoutError:
-        raise AskClaudeError("AI request timed out. Try again.")
+        raise AIError("AI request timed out. Try again.")
     except Exception as e:
-        raise AskClaudeError(f"AI request failed: {e}")
+        raise AIError(f"AI request failed: {e}")
 
     if msg.stop_reason == "refusal" or not msg.content:
-        raise AskClaudeError("The AI declined to answer this request.")
+        raise AIError("The AI declined to answer this request.")
     text = next((b.text for b in msg.content if getattr(b, "type", "text") == "text"), None)
     if text is None:
-        raise AskClaudeError("The AI returned no text. Try again.")
+        raise AIError("The AI returned no text. Try again.")
     if msg.stop_reason == "max_tokens":
         if output_schema:
-            raise AskClaudeError("AI response truncated. Try a shorter note.")
+            raise AIError("AI response truncated. Try a shorter note.")
         text += "\n\n(Response cut off — exceeded token limit.)"
     return text
+
+
+def ask_gemini(system: str, user_content: str, max_tokens: int = 1500,
+               model: Optional[str] = None, output_schema: Optional[dict] = None,
+               api_key: Optional[str] = None) -> str:
+    key = api_key or _get_gemini_api_key()
+    if not key:
+        raise AIError("AI analysis not configured: Google AI (Gemini) API key missing.")
+    from google import genai
+    from google.genai import types
+
+    model = model or _GEMINI_DEBRIEF_MOD
+    client = genai.Client(api_key=key)
+    config_kwargs = {}
+    if system:
+        config_kwargs["system_instruction"] = system
+    if max_tokens:
+        config_kwargs["max_output_tokens"] = max_tokens
+    if output_schema:
+        config_kwargs["response_mime_type"] = "application/json"
+        if isinstance(output_schema, dict) and output_schema.get("type") == "object":
+            props = output_schema.get("properties", {})
+            req = output_schema.get("required", [])
+            config_kwargs["response_schema"] = types.Schema(
+                type=types.Type.OBJECT,
+                properties={k: types.Schema(type=types.Type.STRING) for k in props},
+                required=req if isinstance(req, list) else list(props.keys()),
+            )
+        else:
+            config_kwargs["response_schema"] = output_schema
+
+    try:
+        config = types.GenerateContentConfig(**config_kwargs)
+        resp = client.models.generate_content(
+            model=model,
+            contents=user_content,
+            config=config,
+        )
+    except Exception as e:
+        err = str(e)
+        if "API_KEY_INVALID" in err or "invalid api key" in err.lower():
+            raise AIError("AI request failed: invalid Google AI API key.")
+        if "RESOURCE_EXHAUSTED" in err or "quota" in err.lower():
+            raise AIError("AI request failed: Gemini quota exceeded.")
+        raise AIError(f"AI request failed: {err}")
+
+    if not resp or not resp.text:
+        if resp and resp.candidates and resp.candidates[0].finish_reason:
+            fr = str(resp.candidates[0].finish_reason)
+            if "SAFETY" in fr:
+                raise AIError("The AI declined to answer this request due to safety filters.")
+            if "MAX_TOKENS" in fr:
+                if output_schema:
+                    raise AIError("AI response truncated. Try a shorter note.")
+        raise AIError("The AI returned no text. Try again.")
+
+    return resp.text
+
+
+def ask_ai(system: str, user_content: str, max_tokens: int = 1500,
+           task: str = "general", output_schema: Optional[dict] = None,
+           effort: Optional[str] = None) -> str:
+    provider = _get_active_ai_provider()
+    if provider == "disabled":
+        raise AIError("AI analysis is disabled in Admin settings.")
+    if provider == "gemini":
+        model = _GEMINI_PARSE_MOD if task == "quick_entry" else _GEMINI_DEBRIEF_MOD
+        return ask_gemini(system=system, user_content=user_content, max_tokens=max_tokens,
+                          model=model, output_schema=output_schema)
+    elif provider == "claude":
+        model = _PARSE_MODEL if task == "quick_entry" else _CLAUDE_MODEL
+        return ask_claude(system=system, user_content=user_content, max_tokens=max_tokens,
+                          model=model, output_schema=output_schema, effort=effort)
+    else:
+        raise AIError(f"Unknown AI provider: {provider}")
+
+
+def test_ai_connection(provider: str, api_key: Optional[str] = None) -> dict:
+    prov = (provider or "").lower().strip()
+    if prov == "gemini":
+        key = api_key or _get_gemini_api_key()
+        if not key:
+            return {"ok": False, "error": "No Gemini API key provided or configured."}
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(api_key=key)
+            resp = client.models.generate_content(
+                model=_GEMINI_PARSE_MOD,
+                contents="Hello",
+                config=types.GenerateContentConfig(max_output_tokens=10),
+            )
+            if resp and resp.text:
+                return {"ok": True, "message": f"Connection verified successfully with {_GEMINI_PARSE_MOD}."}
+            return {"ok": False, "error": "Model returned an empty response."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+    elif prov == "claude":
+        key = api_key or _get_claude_api_key()
+        if not key:
+            return {"ok": False, "error": "No Claude API key provided or configured."}
+        try:
+            import anthropic as _anthropic
+            client = _anthropic.Anthropic(api_key=key, timeout=20.0)
+            msg = client.messages.create(
+                model=_CLAUDE_MODEL,
+                max_tokens=10,
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+            if msg and msg.content:
+                return {"ok": True, "message": "Connection verified successfully with Claude."}
+            return {"ok": False, "error": "Model returned an empty response."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+    else:
+        return {"ok": False, "error": f"Unsupported provider: '{provider}'."}
 
 
 @dataclass
@@ -2969,14 +3311,75 @@ async def admin_dashboard(request: Request):
         fleet_today["expense_total"] += exp_tot
         fleet_today["driver_earnings"] += earn
     fleet_today = {k: round(v, 2) if isinstance(v, float) else v for k, v in fleet_today.items()}
+    ai_settings = _read_ai_settings()
+    claude_k = _get_claude_api_key()
+    gemini_k = _get_gemini_api_key()
+    has_claude = bool(claude_k)
+    has_gemini = bool(gemini_k)
+    claude_src = "stored" if ai_settings.get("claude_api_key_encrypted") else ("env" if os.environ.get("ANTHROPIC_API_KEY") else "none")
+    gemini_src = "stored" if ai_settings.get("gemini_api_key_encrypted") else ("env" if os.environ.get("GEMINI_API_KEY") else "none")
+    claude_mask = ("••••••••" + claude_k[-4:]) if len(claude_k) >= 4 else ("••••" if claude_k else "")
+    gemini_mask = ("••••••••" + gemini_k[-4:]) if len(gemini_k) >= 4 else ("••••" if gemini_k else "")
     return _tmpl("admin.html", request, {
         "active_drivers": active_drivers, "inactive_drivers": inactive_drivers, "admins": admins,
         "current_user_id": ctx.user_id, "today_str": today_str, "today_rows": today_rows,
         "fleet_today": fleet_today, "msg": request.query_params.get("msg"),
         "msg_type": request.query_params.get("msg_type", "ok"),
         "reset_url": request.query_params.get("reset_url", ""),
-        "reset_for": request.query_params.get("reset_for", ""), **_ctx_tmpl(ctx)
+        "reset_for": request.query_params.get("reset_for", ""),
+        "ai_provider": _get_active_ai_provider(),
+        "has_claude_key": has_claude,
+        "claude_key_source": claude_src,
+        "claude_key_masked": claude_mask,
+        "has_gemini_key": has_gemini,
+        "gemini_key_source": gemini_src,
+        "gemini_key_masked": gemini_mask,
+        **_ctx_tmpl(ctx)
     })
+
+
+@app.post("/admin/ai-settings")
+async def admin_ai_settings_post(request: Request,
+                                 provider: str = Form("disabled"),
+                                 claude_api_key: str = Form(""),
+                                 gemini_api_key: str = Form(""),
+                                 action: str = Form("save")):
+    _require_admin(request)
+    settings = _read_ai_settings()
+    if action == "clear_claude":
+        settings["claude_api_key_encrypted"] = ""
+        _write_ai_settings(settings)
+        return RedirectResponse("/admin?msg=Claude+API+key+cleared&msg_type=ok", status_code=303)
+    if action == "clear_gemini":
+        settings["gemini_api_key_encrypted"] = ""
+        _write_ai_settings(settings)
+        return RedirectResponse("/admin?msg=Gemini+API+key+cleared&msg_type=ok", status_code=303)
+
+    prov = provider.lower().strip()
+    if prov in ("disabled", "claude", "gemini"):
+        settings["provider"] = prov
+    else:
+        settings["provider"] = "disabled"
+
+    if claude_api_key.strip():
+        settings["claude_api_key_encrypted"] = _encrypt_key(claude_api_key.strip())
+    if gemini_api_key.strip():
+        settings["gemini_api_key_encrypted"] = _encrypt_key(gemini_api_key.strip())
+
+    _write_ai_settings(settings)
+    return RedirectResponse("/admin?msg=AI+settings+saved+successfully&msg_type=ok", status_code=303)
+
+
+@app.post("/api/admin/ai/test")
+async def admin_ai_test_api(request: Request):
+    _require_admin(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    provider = str(body.get("provider", "")).strip()
+    api_key = str(body.get("api_key", "")).strip() or None
+    return test_ai_connection(provider, api_key=api_key)
 
 
 @app.post("/admin/create-admin")
@@ -3234,7 +3637,7 @@ async def index(request: Request):
         return RedirectResponse("/setup", status_code=303)
     return _tmpl("index.html", request, {
         "profile": profile, "today": date.today().isoformat(),
-        "google_maps_key": _GOOGLE_MAPS_KEY, "ask_enabled": bool(_ANTHROPIC_KEY), **_ctx_tmpl(ctx)
+        "google_maps_key": _GOOGLE_MAPS_KEY, "ask_enabled": _is_ai_enabled(), **_ctx_tmpl(ctx)
     })
 
 
@@ -3270,7 +3673,7 @@ async def debrief_page(request: Request):
     if not ctx:
         return RedirectResponse("/login", status_code=303)
     return _tmpl("debrief.html", request, {
-        "profile": _read_profile(ctx.effective_id), "ask_enabled": bool(_ANTHROPIC_KEY),
+        "profile": _read_profile(ctx.effective_id), "ask_enabled": _is_ai_enabled(),
         "today": date.today().isoformat(), **_ctx_tmpl(ctx)
     })
 
@@ -3383,9 +3786,16 @@ async def parse_pickup(request: Request):
               f"pickup_time must be 24h HH:MM. payment_method must be Cash, Credit, or Voucher.\n"
               + (f"Driver shorthand:\n{places}\n" if places else ""))
     try:
-        raw = ask_claude(system, text, max_tokens=1024, model=_PARSE_MODEL, output_schema=_PARSE_SCHEMA, effort="low")
-        data = json.loads(raw)
-    except (AskClaudeError, ValueError, TypeError) as e:
+        raw = ask_ai(system, text, max_tokens=1024, task="quick_entry", output_schema=_PARSE_SCHEMA, effort="low")
+        clean_raw = raw.strip()
+        if clean_raw.startswith("```json"):
+            clean_raw = clean_raw[7:]
+        elif clean_raw.startswith("```"):
+            clean_raw = clean_raw[3:]
+        if clean_raw.endswith("```"):
+            clean_raw = clean_raw[:-3]
+        data = json.loads(clean_raw.strip())
+    except (AIError, ValueError, TypeError) as e:
         return {"error": str(e)}
     fields = {k: str(data.get(k) or "").strip() for k in _PICKUP_FIELDS}
     if not any(fields.values()):
@@ -3572,8 +3982,8 @@ async def report_pdf(request: Request, from_date: str = "", to_date: str = ""):
 @app.post("/api/ask")
 async def ask_api(request: Request):
     did = _auth(request)
-    if not _ANTHROPIC_KEY:
-        raise HTTPException(503, "AI analysis not configured.")
+    if not _is_ai_enabled():
+        raise HTTPException(503, "AI analysis not configured or disabled.")
     body = await request.json()
     q = str(body.get("question", "")).strip()
     if not q:
@@ -3586,8 +3996,8 @@ async def ask_api(request: Request):
     system = (f"You are a data analyst for a taxi driver. Pre-verified totals: {json.dumps(totals)}. "
               f"Pickups ({len(pickups)}): {json.dumps(pickups[-200:])}. Be concise and exact.")
     try:
-        return {"answer": ask_claude(system, q, max_tokens=4096)}
-    except AskClaudeError as e:
+        return {"answer": ask_ai(system, q, max_tokens=4096, task="ask")}
+    except AIError as e:
         return {"error": str(e)}
 
 
@@ -3596,8 +4006,8 @@ async def debrief_api(request: Request, period: str = "day", start: str = "", en
     ctx = _get_auth_ctx(request)
     if not ctx:
         raise HTTPException(401, "Not authenticated")
-    if not _ANTHROPIC_KEY:
-        raise HTTPException(503, "AI analysis not configured.")
+    if not _is_ai_enabled():
+        raise HTTPException(503, "AI analysis not configured or disabled.")
     today = date.today()
     if period == "day":
         s, e = today.isoformat(), today.isoformat()
@@ -3616,22 +4026,23 @@ async def debrief_api(request: Request, period: str = "day", start: str = "", en
     debriefs = _read(DEBRIEFS_F, did)
     if not isinstance(debriefs, dict):
         debriefs = {}
+    active_model = _get_active_model_name("debrief")
     if not force and cache_key in debriefs and debriefs[cache_key].get("pickups_hash") == phash:
         ent = debriefs[cache_key]
-        return {"debrief": ent["text"], "model": ent.get("model", _CLAUDE_MODEL),
+        return {"debrief": ent["text"], "model": ent.get("model", active_model),
                 "generated_at": ent["generated_at"], "cached": True, "start": s, "end": e}
     if ctx.is_impersonating:
         raise HTTPException(403, "Read-only")
     stats = day_totals(pickups, _read_profile(did))
     try:
-        text = ask_claude("Analyze this taxi driver's shift concisely under 350 words using the exact stats.",
-                          f"Period {s} to {e}. Totals: {json.dumps(stats)}.", max_tokens=1200)
-    except AskClaudeError as err:
+        text = ask_ai("Analyze this taxi driver's shift concisely under 350 words using the exact stats.",
+                      f"Period {s} to {e}. Totals: {json.dumps(stats)}.", max_tokens=1200, task="debrief")
+    except AIError as err:
         return {"error": str(err), "start": s, "end": e}
     gen_at = datetime.utcnow().isoformat()
-    debriefs[cache_key] = {"text": text, "model": _CLAUDE_MODEL, "generated_at": gen_at, "pickups_hash": phash}
+    debriefs[cache_key] = {"text": text, "model": active_model, "generated_at": gen_at, "pickups_hash": phash}
     _write(DEBRIEFS_F, debriefs, did)
-    return {"debrief": text, "model": _CLAUDE_MODEL, "generated_at": gen_at, "cached": False, "start": s, "end": e}
+    return {"debrief": text, "model": active_model, "generated_at": gen_at, "cached": False, "start": s, "end": e}
 
 
 # ── Customers ────────────────────────────────────────────────────

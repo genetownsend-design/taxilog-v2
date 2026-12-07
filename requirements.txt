@@ -1,4 +1,4 @@
-fastapi==0.104.1
+fastapi>=0.104.1
 uvicorn[standard]
 jinja2==3.1.4
 python-multipart
@@ -9,3 +9,5 @@ itsdangerous
 bcrypt
 anthropic
 python-dotenv
+google-genai
+cryptography

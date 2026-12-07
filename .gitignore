@@ -1,7 +1,12 @@
 __pycache__/
 *.pyc
 .env
+.env.deploy
+.env.*
 data/
 appBackup/
 templates/
 static/
+.venv/
+.pytest_cache/
+ai_settings.json
