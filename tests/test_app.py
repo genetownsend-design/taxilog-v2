@@ -461,3 +461,62 @@ def test_debrief_api_gemini(client):
         assert resp2.status_code == 200
         assert resp2.json()["cached"] is True
         assert resp2.json()["model"] == "gemini-3.8-flash"
+
+
+# ════════════════════════════════════════════════════════════════
+# 5. VM Wakeup Splash & Waiting GIF Tests
+# ════════════════════════════════════════════════════════════════
+
+def test_health_endpoint_unauthenticated(client):
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+    assert "no-store" in resp.headers.get("cache-control", "")
+
+
+def test_cigar_duck_gif_served(client):
+    resp = client.get("/static/img/CigarDuck.gif")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("image/gif")
+    assert resp.content[:6] == b"GIF89a"
+    assert len(resp.content) == (BASE_DIR / "CigarDuck.gif").stat().st_size
+
+
+def test_service_worker_route_and_contents(client):
+    resp = client.get("/sw.js")
+    assert resp.status_code == 200
+    assert "javascript" in resp.headers["content-type"]
+    assert "no-cache" in resp.headers.get("cache-control", "")
+    assert resp.headers.get("service-worker-allowed") == "/"
+    assert "/static/img/CigarDuck.gif" in resp.text
+    assert "/api/health" in resp.text
+    assert "SPLASH_HTML" in resp.text
+
+
+def test_wakeup_script_loaded_on_auth_and_app_pages(client):
+    # Static JS asset served
+    js_resp = client.get("/static/js/wakeup.js")
+    assert js_resp.status_code == 200
+    assert "/static/img/CigarDuck.gif" in js_resp.text
+    assert "/sw.js" in js_resp.text
+
+    # Included on /login and /register
+    login_resp = client.get("/login")
+    assert login_resp.status_code == 200
+    assert "/static/js/wakeup.js" in login_resp.text
+
+    reg_resp = client.get("/register")
+    assert reg_resp.status_code == 200
+    assert "/static/js/wakeup.js" in reg_resp.text
+
+    # Root still redirects to /login when unauthenticated (ship.sh smoke check)
+    root_resp = client.get("/", follow_redirects=False)
+    assert root_resp.status_code == 303
+
+    # Included on authenticated driver page
+    _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    app_resp = client.get("/")
+    assert app_resp.status_code == 200
+    assert "/static/js/wakeup.js" in app_resp.text
+

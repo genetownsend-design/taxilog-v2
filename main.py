@@ -46,6 +46,7 @@ AI_SETTINGS_F = DATA_DIR / "ai_settings.json"
 DATA_DIR.mkdir(exist_ok=True)
 (BASE_DIR / "static" / "css").mkdir(parents=True, exist_ok=True)
 (BASE_DIR / "static" / "js").mkdir(parents=True, exist_ok=True)
+(BASE_DIR / "static" / "img").mkdir(parents=True, exist_ok=True)
 (BASE_DIR / "templates").mkdir(exist_ok=True)
 
 # ════════════════════════════════════════════════════════════════
@@ -342,6 +343,7 @@ BASE_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div id="toast" class="toast" style="display:none"></div>
+<script src="/static/js/wakeup.js"></script>
 <script src="/static/js/app.js"></script>
 {% block extra_js %}{% endblock %}
 </body>
@@ -812,6 +814,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
   <p class="auth-foot">New driver? <a href="/register" class="auth-link">Create an account</a></p>
   {% endif %}
 </div>
+<script src="/static/js/wakeup.js"></script>
 </body>
 </html>
 """
@@ -847,6 +850,7 @@ REGISTER_HTML = r"""<!DOCTYPE html>
   </form>
   <p class="auth-foot">Already registered? <a href="/login" class="auth-link">Sign in</a></p>
 </div>
+<script src="/static/js/wakeup.js"></script>
 </body>
 </html>
 """
@@ -873,6 +877,7 @@ ADMIN_REGISTER_HTML = r"""<!DOCTYPE html>
   </form>
   <p class="auth-foot"><a href="/login" class="auth-link">&larr; Back to Sign In</a></p>
 </div>
+<script src="/static/js/wakeup.js"></script>
 </body>
 </html>
 """
@@ -902,6 +907,7 @@ ADMIN_RESET_HTML = r"""<!DOCTYPE html>
   </form>
   <p class="auth-foot"><a href="/admin" class="auth-link">&larr; Back to Admin</a></p>
 </div>
+<script src="/static/js/wakeup.js"></script>
 </body>
 </html>
 """
@@ -930,6 +936,7 @@ RESET_PASSWORD_HTML = r"""<!DOCTYPE html>
   </form>
   {% endif %}
 </div>
+<script src="/static/js/wakeup.js"></script>
 </body>
 </html>
 """
@@ -1612,6 +1619,18 @@ body{
 #clk-hint{text-align:center;font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600;margin-bottom:12px}
 #clk-cancel{width:100%;padding:8px;border:1px solid var(--hairline);border-radius:7px;background:#fff;cursor:pointer;font-family:var(--font-sans);font-size:13px;font-weight:600;color:var(--muted)}
 #clk-cancel:hover{background:var(--paper);color:var(--ink)}
+
+/* VM Wakeup / Slow-Load Waiting Overlay */
+#tl-wake-overlay{position:fixed;inset:0;z-index:9998;background:rgba(22,22,20,.62);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;padding:20px}
+#tl-wake-overlay.show{display:flex}
+.tl-wake-card{background:var(--surface);border:1px solid var(--hairline);border-radius:14px;padding:24px 22px 20px;width:100%;max-width:380px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.28)}
+.tl-wake-media{width:100%;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:var(--asphalt);margin-bottom:14px;border:1px solid var(--hairline)}
+.tl-wake-media img{width:100%;height:100%;object-fit:cover;display:block}
+.tl-wake-title{font-size:16px;font-weight:700;letter-spacing:-.01em;color:var(--ink)}
+.tl-wake-sub{font-size:12.5px;color:var(--muted);margin-top:4px}
+.tl-wake-bar{height:4px;background:var(--paper);border-radius:99px;overflow:hidden;margin-top:14px;border:1px solid var(--hairline)}
+.tl-wake-bar-fill{width:38%;height:100%;background:var(--cab);border-radius:99px;animation:tlWakeSlide 1.3s ease-in-out infinite}
+@keyframes tlWakeSlide{0%{transform:translateX(-110%)}100%{transform:translateX(360%)}}
 """
 
 # ════════════════════════════════════════════════════════════════
@@ -2482,6 +2501,404 @@ async function generateDebrief(force){
 """
 
 # ════════════════════════════════════════════════════════════════
+# VM WAKEUP CLIENT + SERVICE WORKER (CigarDuck.gif Waiting Screen)
+# ════════════════════════════════════════════════════════════════
+
+WAKEUP_JS = r"""/* TaxiLog v2 VM wakeup helper & Service Worker registration */
+(function(){
+  if(window.__tlWakeupInit) return;
+  window.__tlWakeupInit = true;
+
+  var GIF_URL = '/static/img/CigarDuck.gif';
+  var FETCH_DELAY_MS = 600;
+  var NAV_DELAY_MS = 500;
+  var SKIP_PATHS = ['/api/health', '/api/customers/suggest', '/api/customers/lookup',
+                    '/api/debrief', '/api/ask', '/api/parse-pickup'];
+
+  // Register Service Worker after load so CigarDuck.gif is cached for future cold starts
+  if('serviceWorker' in navigator){
+    window.addEventListener('load', function(){
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function(){});
+    });
+  }
+
+  var overlay = null;
+  var imgLoaded = false;
+  var pendingFetches = 0;
+  var showTimer = null;
+  var navTimer = null;
+
+  function ensureOverlay(){
+    if(overlay) return overlay;
+    overlay = document.createElement('div');
+    overlay.id = 'tl-wake-overlay';
+    overlay.setAttribute('role', 'status');
+    overlay.setAttribute('aria-live', 'polite');
+    overlay.innerHTML = ''
+      + '<div class="tl-wake-card">'
+        + '<div class="tl-wake-media"><img id="tl-wake-img" alt="Loading TaxiLog"></div>'
+        + '<div class="tl-wake-title" id="tl-wake-title">Warming up the engine&hellip;</div>'
+        + '<div class="tl-wake-sub" id="tl-wake-sub">Hang tight while the server wakes up.</div>'
+        + '<div class="tl-wake-bar"><div class="tl-wake-bar-fill"></div></div>'
+      + '</div>';
+    document.body.appendChild(overlay);
+    return overlay;
+  }
+
+  function showOverlay(title, sub){
+    var el = ensureOverlay();
+    if(!imgLoaded){
+      var img = el.querySelector('#tl-wake-img');
+      if(img) img.src = GIF_URL;
+      imgLoaded = true;
+    }
+    if(title) el.querySelector('#tl-wake-title').textContent = title;
+    if(sub)   el.querySelector('#tl-wake-sub').textContent = sub;
+    el.classList.add('show');
+  }
+
+  function hideOverlay(){
+    clearTimeout(showTimer); showTimer = null;
+    clearTimeout(navTimer);  navTimer  = null;
+    if(overlay) overlay.classList.remove('show');
+  }
+
+  window.TaxiLogWakeup = { show: showOverlay, hide: hideOverlay };
+
+  function shouldWatchFetch(input){
+    try {
+      var raw = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if(!raw) return false;
+      var u = new URL(raw, window.location.origin);
+      if(u.origin !== window.location.origin) return false;
+      for(var i = 0; i < SKIP_PATHS.length; i++){
+        if(u.pathname.indexOf(SKIP_PATHS[i]) === 0) return false;
+      }
+      return true;
+    } catch(e){
+      return false;
+    }
+  }
+
+  // Wrap fetch to display the waiting GIF if an API request stalls (e.g. VM waking up after idle)
+  var nativeFetch = window.fetch;
+  if(typeof nativeFetch === 'function'){
+    window.fetch = function(input, init){
+      if(!shouldWatchFetch(input)) return nativeFetch.apply(this, arguments);
+      pendingFetches++;
+      if(!showTimer && (!overlay || !overlay.classList.contains('show'))){
+        showTimer = setTimeout(function(){
+          showTimer = null;
+          if(pendingFetches > 0) showOverlay('Warming up the engine\u2026', 'Hang tight while the server wakes up.');
+        }, FETCH_DELAY_MS);
+      }
+      var finish = function(){
+        pendingFetches = Math.max(0, pendingFetches - 1);
+        if(pendingFetches === 0){
+          clearTimeout(showTimer); showTimer = null;
+          if(overlay) overlay.classList.remove('show');
+        }
+      };
+      return nativeFetch.apply(this, arguments).then(function(resp){
+        finish();
+        return resp;
+      }, function(err){
+        finish();
+        throw err;
+      });
+    };
+  }
+
+  // Show waiting GIF on slow full-page form submissions (e.g. Sign In / Setup after idle)
+  document.addEventListener('submit', function(e){
+    if(e.defaultPrevented) return;
+    var form = e.target;
+    if(!form || form.tagName !== 'FORM') return;
+    if(form.target && form.target !== '_self') return;
+    clearTimeout(navTimer);
+    navTimer = setTimeout(function(){
+      showOverlay('Warming up the engine\u2026', 'Hang tight while the server wakes up.');
+    }, NAV_DELAY_MS);
+  }, false);
+
+  // Fallback for slow page link clicks when SW isn't controlling the page yet
+  document.addEventListener('click', function(e){
+    if(e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if(!a) return;
+    if(a.hasAttribute('download')) return;
+    if(a.target && a.target !== '_self') return;
+    var href = a.getAttribute('href') || '';
+    if(!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) return;
+    try {
+      var u = new URL(a.href, window.location.origin);
+      if(u.origin !== window.location.origin) return;
+      if(u.pathname.indexOf('/api/') === 0) return;
+    } catch(err){ return; }
+    clearTimeout(navTimer);
+    navTimer = setTimeout(function(){
+      showOverlay('Warming up the engine\u2026', 'Hang tight while the server wakes up.');
+    }, 650);
+  }, false);
+
+  window.addEventListener('pageshow', hideOverlay);
+  window.addEventListener('pagehide', function(){
+    clearTimeout(navTimer); navTimer = null;
+  });
+})();
+"""
+
+SW_JS = r"""/* TaxiLog v2 Cold-Start Wakeup Service Worker */
+const CACHE_NAME = 'taxilog-wakeup-v1';
+const GIF_URL = '/static/img/CigarDuck.gif';
+const HEALTH_PATH = '/api/health';
+const COLD_START_MS = 450;
+
+let bypassUntil = 0;
+
+const SPLASH_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Waking up TaxiLog&hellip;</title>
+  <style>
+    *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+    body{
+      font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+      background:#F6F5F0;color:#161614;min-height:100vh;
+      display:flex;align-items:center;justify-content:center;padding:24px;
+      -webkit-font-smoothing:antialiased;
+    }
+    .wake-card{
+      background:#FFFFFF;border:1px solid #E3E0D7;border-radius:16px;
+      padding:26px 24px 22px;width:100%;max-width:420px;text-align:center;
+      box-shadow:0 16px 40px rgba(22,22,20,.08);
+    }
+    .wake-brand{display:inline-flex;align-items:center;gap:8px;margin-bottom:18px}
+    .brand-mark{
+      width:30px;height:30px;border-radius:8px;background:#1C1C1A;color:#D49B00;
+      display:flex;align-items:center;justify-content:center;
+    }
+    .brand-mark svg{width:16px;height:16px}
+    .brand-title{font-weight:700;font-size:17px;letter-spacing:-.02em}
+    .brand-badge{
+      font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+      font-size:10px;font-weight:600;text-transform:uppercase;
+      padding:1px 5px;border-radius:4px;background:#F6F5F0;
+      border:1px solid #E3E0D7;color:#6B6962;
+    }
+    .wake-media{
+      width:100%;aspect-ratio:16/9;border-radius:11px;overflow:hidden;
+      background:#1C1C1A;border:1px solid #E3E0D7;margin-bottom:16px;
+    }
+    .wake-media img{width:100%;height:100%;object-fit:cover;display:block}
+    .wake-title{font-size:18px;font-weight:700;letter-spacing:-.02em;color:#161614}
+    .wake-sub{font-size:13px;color:#6B6962;margin-top:6px;line-height:1.5}
+    .wake-bar{
+      height:5px;background:#F6F5F0;border:1px solid #E3E0D7;border-radius:99px;
+      overflow:hidden;margin-top:16px;
+    }
+    .wake-bar-fill{
+      width:38%;height:100%;background:#D49B00;border-radius:99px;
+      animation:slide 1.3s ease-in-out infinite;
+    }
+    @keyframes slide{0%{transform:translateX(-110%)}100%{transform:translateX(360%)}}
+    .wake-status{
+      margin-top:10px;font-size:12px;color:#9A978E;
+      font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+    }
+    .wake-retry{
+      margin-top:14px;display:inline-flex;align-items:center;justify-content:center;
+      padding:8px 16px;border-radius:7px;border:none;background:#1C1C1A;color:#fff;
+      font-size:13px;font-weight:600;cursor:pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="wake-card">
+    <div class="wake-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="5" width="18" height="14" rx="2"/>
+          <path d="M7 10h10M7 14h4"/>
+        </svg>
+      </div>
+      <span class="brand-title">TaxiLog</span>
+      <span class="brand-badge">v2</span>
+    </div>
+    <div class="wake-media">
+      <img src="/static/img/CigarDuck.gif" alt="Waking up TaxiLog">
+    </div>
+    <h1 class="wake-title">Warming up the engine&hellip;</h1>
+    <p class="wake-sub">The server was resting while idle. Hang tight &mdash; you&rsquo;ll be right in as soon as it&rsquo;s ready.</p>
+    <div class="wake-bar"><div class="wake-bar-fill"></div></div>
+    <div class="wake-status" id="wakeStatus">Starting server&hellip;</div>
+    <button type="button" class="wake-retry" id="wakeRetry" style="display:none" onclick="retryNow()">Try Again</button>
+  </div>
+  <script>
+    (function(){
+      var started = Date.now();
+      var done = false;
+      var statusEl = document.getElementById('wakeStatus');
+      var retryBtn = document.getElementById('wakeRetry');
+
+      function elapsed(){
+        return Math.max(1, Math.round((Date.now() - started) / 1000));
+      }
+
+      async function ping(){
+        if(done) return;
+        if(!navigator.onLine){
+          statusEl.textContent = 'Offline \u2014 waiting for connection\u2026';
+          retryBtn.style.display = 'inline-flex';
+          setTimeout(ping, 2000);
+          return;
+        }
+        try {
+          var ctrl = new AbortController();
+          var t = setTimeout(function(){ ctrl.abort(); }, 15000);
+          var r = await fetch('/api/health?_w=' + Date.now(), { cache: 'no-store', signal: ctrl.signal });
+          clearTimeout(t);
+          if(r.ok){
+            done = true;
+            statusEl.textContent = 'Ready! Opening TaxiLog\u2026';
+            if(navigator.serviceWorker && navigator.serviceWorker.controller){
+              navigator.serviceWorker.controller.postMessage({ type: 'WAKE_READY' });
+            }
+            setTimeout(function(){ window.location.reload(); }, 50);
+            return;
+          }
+        } catch(e){}
+        var sec = elapsed();
+        statusEl.textContent = 'Still starting up (' + sec + 's)\u2026';
+        if(sec >= 20) retryBtn.style.display = 'inline-flex';
+        setTimeout(ping, 1200);
+      }
+
+      window.retryNow = function(){
+        retryBtn.style.display = 'none';
+        statusEl.textContent = 'Reconnecting\u2026';
+        ping();
+      };
+
+      setInterval(function(){
+        if(!done && navigator.onLine){
+          var sec = elapsed();
+          if(sec >= 2) statusEl.textContent = 'Starting server (' + sec + 's)\u2026';
+        }
+      }, 1000);
+
+      ping();
+    })();
+  </script>
+</body>
+</html>`;
+
+function splashResponse(){
+  return new Response(SPLASH_HTML, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.add(GIF_URL))
+      .then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('message', (event) => {
+  if(event.data && event.data.type === 'WAKE_READY'){
+    bypassUntil = Date.now() + 20000;
+  }
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if(req.method !== 'GET') return;
+
+  const url = new URL(req.url);
+  if(url.origin !== self.location.origin) return;
+
+  // Serve CigarDuck.gif straight from local Cache Storage so it renders immediately while VM boots
+  if(url.pathname === GIF_URL){
+    event.respondWith(
+      caches.match(GIF_URL).then((cached) => cached || fetch(req).then((resp) => {
+        if(resp && resp.ok){
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(GIF_URL, copy));
+        }
+        return resp;
+      }))
+    );
+    return;
+  }
+
+  // Mark server awake as soon as /api/health returns 200
+  if(url.pathname === HEALTH_PATH){
+    event.respondWith(
+      fetch(req).then((resp) => {
+        if(resp && resp.ok) bypassUntil = Date.now() + 20000;
+        return resp;
+      })
+    );
+    return;
+  }
+
+  // Page navigations: race real response vs COLD_START_MS so warm loads never flash
+  if(req.mode === 'navigate'
+     && !url.pathname.startsWith('/api/')
+     && !url.pathname.startsWith('/static/')
+     && url.pathname !== '/sw.js'){
+    if(Date.now() < bypassUntil){
+      event.respondWith(fetch(req));
+      return;
+    }
+
+    const netPromise = fetch(req);
+    event.respondWith(new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if(settled) return;
+        settled = true;
+        // Keep the initial request alive so Cloud Run finishes spinning up
+        event.waitUntil(
+          netPromise.then(() => { bypassUntil = Date.now() + 20000; }).catch(() => {})
+        );
+        resolve(splashResponse());
+      }, COLD_START_MS);
+
+      netPromise.then((resp) => {
+        if(settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(resp);
+      }).catch(() => {
+        if(settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(splashResponse());
+      });
+    }));
+  }
+});
+"""
+
+# ════════════════════════════════════════════════════════════════
 # WRITE ASSETS TO DISK ON STARTUP
 # ════════════════════════════════════════════════════════════════
 
@@ -2498,11 +2915,19 @@ _ASSETS = {
     "templates/reset_password.html": RESET_PASSWORD_HTML,
     "static/css/style.css":          CSS,
     "static/js/app.js":              JS,
+    "static/js/wakeup.js":           WAKEUP_JS,
 }
 for _rel, _content in _ASSETS.items():
     _p = BASE_DIR / _rel
     _p.parent.mkdir(parents=True, exist_ok=True)
     _p.write_text(_content, encoding="utf-8")
+
+_DUCK_SRC = BASE_DIR / "CigarDuck.gif"
+_DUCK_DST = BASE_DIR / "static" / "img" / "CigarDuck.gif"
+if _DUCK_SRC.exists():
+    _DUCK_DST.parent.mkdir(parents=True, exist_ok=True)
+    if not _DUCK_DST.exists() or _DUCK_DST.stat().st_size != _DUCK_SRC.stat().st_size:
+        shutil.copy2(_DUCK_SRC, _DUCK_DST)
 
 # ════════════════════════════════════════════════════════════════
 # CONFIG, AUTH & STORAGE HELPERS
@@ -3110,6 +3535,25 @@ def _require_admin(request: Request) -> AuthCtx:
     if ctx.role != "admin":
         raise HTTPException(403, "Admin access required")
     return ctx
+
+
+# ── Health & Wakeup Service Worker ───────────────────────────────
+@app.get("/api/health")
+async def health_check():
+    return Response(
+        content='{"ok":true}',
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/sw.js")
+async def service_worker():
+    return Response(
+        content=SW_JS,
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
 
 
 # ── Auth Routes ──────────────────────────────────────────────────
