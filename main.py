@@ -10,11 +10,15 @@
 import base64
 import csv
 import hashlib
+import hmac
 import inspect as _inspect
 import io
 import json
+import logging
 import math
 import os
+import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -25,13 +29,13 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from xml.sax.saxutils import escape as _xml_escape
 
 import bcrypt as _bcrypt_lib
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -74,6 +78,7 @@ BASE_HTML = r"""<!DOCTYPE html>
 <div class="view-banner">
   <span>Viewing <strong>{{ viewed_name }}</strong>'s account &mdash; Read Only</span>
   <form action="/admin/exit-view" method="post" style="display:inline;margin:0">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit" class="view-banner-exit">Exit View</button>
   </form>
 </div>
@@ -128,6 +133,7 @@ BASE_HTML = r"""<!DOCTYPE html>
         {% endif %}
       {% endif %}
       <form action="/logout" method="post" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn btn-ghost btn-sm">Sign Out</button>
       </form>
     </div>
@@ -691,6 +697,7 @@ SETUP_HTML = r"""{% extends "base.html" %}
     </div>
     <div class="panel-body">
       <form action="/setup" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="row-2">
           <div class="field-group">
             <label class="field-label">Driver Name <span class="required">*</span></label>
@@ -830,6 +837,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
   {% if success %}<div class="inline-msg inline-msg-ok">{{ success }}</div>{% endif %}
   {% if error %}<div class="inline-msg inline-msg-err">{{ error }}</div>{% endif %}
   <form action="/login" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="field-group"><label class="field-label">Username</label><input type="text" name="username" class="field-input" required autofocus autocomplete="username"></div>
     <div class="field-group"><label class="field-label">Password</label><input type="password" name="password" class="field-input" required autocomplete="current-password"></div>
     <button type="submit" class="btn btn-asphalt btn-full mt-2">Sign In</button>
@@ -867,6 +875,7 @@ REGISTER_HTML = r"""<!DOCTYPE html>
   <p class="auth-sub">{% if is_first %}Set up the first driver account{% else %}Register a new driver{% endif %}</p>
   {% if error %}<div class="inline-msg inline-msg-err">{{ error }}</div>{% endif %}
   <form action="/register" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="field-group"><label class="field-label">Username *</label><input type="text" name="username" class="field-input" required autofocus autocomplete="username"></div>
     <div class="field-group"><label class="field-label">Password *</label><input type="password" name="password" class="field-input" required minlength="6" autocomplete="new-password"></div>
     <div class="field-group"><label class="field-label">Confirm Password *</label><input type="password" name="confirm" class="field-input" required minlength="6" autocomplete="new-password"></div>
@@ -893,6 +902,7 @@ ADMIN_REGISTER_HTML = r"""<!DOCTYPE html>
   <p class="auth-sub">Requires the ADMIN_SECRET environment key</p>
   {% if error %}<div class="inline-msg inline-msg-err">{{ error }}</div>{% endif %}
   <form action="/admin/register" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="field-group"><label class="field-label">Username *</label><input type="text" name="username" class="field-input" required autofocus></div>
     <div class="field-group"><label class="field-label">Password *</label><input type="password" name="password" class="field-input" required minlength="6"></div>
     <div class="field-group"><label class="field-label">Confirm Password *</label><input type="password" name="confirm" class="field-input" required minlength="6"></div>
@@ -926,6 +936,7 @@ ADMIN_RESET_HTML = r"""<!DOCTYPE html>
   </div>
   {% endif %}
   <form action="/admin/reset" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="field-group"><label class="field-label">Driver Username</label><input type="text" name="username" class="field-input" required autofocus></div>
     <button type="submit" class="btn btn-asphalt btn-full">Generate Link</button>
   </form>
@@ -953,6 +964,7 @@ RESET_PASSWORD_HTML = r"""<!DOCTYPE html>
   {% else %}
   {% if form_error %}<div class="inline-msg inline-msg-err">{{ form_error }}</div>{% endif %}
   <form action="/reset-password" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="token" value="{{ token }}">
     <div class="field-group"><label class="field-label">New Password</label><input type="password" name="new_password" class="field-input" required minlength="6" autofocus></div>
     <div class="field-group"><label class="field-label">Confirm Password</label><input type="password" name="new_password2" class="field-input" required minlength="6"></div>
@@ -1059,6 +1071,7 @@ ADMIN_HTML = r"""{% extends "base.html" %}
       <p class="help-copy">Configure the AI engine for Quick Entry parsing, Ask About Your Data, and Shift Debrief. API keys are encrypted at rest with Fernet and strictly excluded from fleet backups.</p>
 
       <form action="/admin/ai-settings" method="post" id="aiSettingsForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="field-group">
           <label class="field-label">Active Provider</label>
           <select name="provider" id="aiProviderSelect" class="field-input">
@@ -1159,9 +1172,9 @@ ADMIN_HTML = r"""{% extends "base.html" %}
           <td class="mono muted">{{ d.created_at[:10] }}</td>
           <td>
             <div class="btn-group">
-              <a href="/admin/view/{{ d.id }}" class="btn btn-ghost btn-sm">View</a>
-              <form action="/admin/driver/{{ d.id }}/reset" method="post" style="margin:0"><button type="submit" class="btn btn-ghost btn-sm">Reset PW</button></form>
-              <form action="/admin/deactivate/{{ d.id }}" method="post" style="margin:0"><button type="button" class="btn btn-ghost btn-sm" onclick="confirmFormBtn(this,'Confirm Deactivate')">Deactivate</button></form>
+              <form action="/admin/view/{{ d.id }}" method="post" style="margin:0"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-ghost btn-sm">View</button></form>
+              <form action="/admin/driver/{{ d.id }}/reset" method="post" style="margin:0"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-ghost btn-sm">Reset PW</button></form>
+              <form action="/admin/deactivate/{{ d.id }}" method="post" style="margin:0"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="button" class="btn btn-ghost btn-sm" onclick="confirmFormBtn(this,'Confirm Deactivate')">Deactivate</button></form>
             </div>
           </td>
         </tr>
@@ -1187,8 +1200,8 @@ ADMIN_HTML = r"""{% extends "base.html" %}
           <td class="mono muted">{{ d.created_at[:10] }}</td>
           <td>
             <div class="btn-group">
-              <form action="/admin/reactivate/{{ d.id }}" method="post" style="margin:0"><button type="submit" class="btn btn-ghost btn-sm">Reactivate</button></form>
-              <form action="/admin/delete/{{ d.id }}" method="post" style="margin:0"><button type="button" class="btn btn-danger btn-sm" onclick="confirmFormBtn(this,'Confirm Delete')">Delete Forever</button></form>
+              <form action="/admin/reactivate/{{ d.id }}" method="post" style="margin:0"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-ghost btn-sm">Reactivate</button></form>
+              <form action="/admin/delete/{{ d.id }}" method="post" style="margin:0"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="button" class="btn btn-danger btn-sm" onclick="confirmFormBtn(this,'Confirm Delete')">Delete Forever</button></form>
             </div>
           </td>
         </tr>
@@ -1211,7 +1224,7 @@ ADMIN_HTML = r"""{% extends "base.html" %}
           <td class="mono muted">{{ a.created_at[:10] }}</td>
           <td>
             {% if a.id != current_user_id %}
-            <form action="/admin/deactivate/{{ a.id }}" method="post" style="margin:0"><button type="button" class="btn btn-ghost btn-sm" onclick="confirmFormBtn(this,'Confirm')">Deactivate</button></form>
+            <form action="/admin/deactivate/{{ a.id }}" method="post" style="margin:0"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="button" class="btn btn-ghost btn-sm" onclick="confirmFormBtn(this,'Confirm')">Deactivate</button></form>
             {% else %}<span class="muted">&mdash;</span>{% endif %}
           </td>
         </tr>
@@ -1223,6 +1236,7 @@ ADMIN_HTML = r"""{% extends "base.html" %}
       <button type="button" class="btn btn-ghost btn-sm" onclick="var p=document.getElementById('addAdminPanel');p.style.display=p.style.display==='none'?'block':'none'">+ Add Admin</button>
       <div id="addAdminPanel" style="display:none;margin-top:14px;max-width:340px">
         <form action="/admin/create-admin" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="field-group"><label class="field-label">Username *</label><input type="text" name="username" class="field-input" required></div>
           <div class="field-group"><label class="field-label">Password *</label><input type="password" name="password" class="field-input" required minlength="6"></div>
           <div class="field-group"><label class="field-label">Confirm *</label><input type="password" name="confirm" class="field-input" required minlength="6"></div>
@@ -1662,10 +1676,31 @@ body{
 # ════════════════════════════════════════════════════════════════
 
 JS = r"""/* TaxiLog v2 client */
+function getCsrfToken(){
+  const m = document.cookie.match(/(?:^|;\s*)txl_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
 (function(){
   const _f = window.fetch;
-  window.fetch = async function(...a){
-    const r = await _f(...a);
+  window.fetch = async function(input, init){
+    const opts = init ? Object.assign({}, init) : {};
+    const method = String(opts.method || (input && input.method) || 'GET').toUpperCase();
+    if(method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'){
+      try {
+        const rawUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        const u = new URL(rawUrl, window.location.origin);
+        if(u.origin === window.location.origin){
+          const tok = getCsrfToken();
+          if(tok){
+            const hdrs = new Headers(opts.headers || (input && input.headers) || undefined);
+            if(!hdrs.has('X-CSRF-Token')) hdrs.set('X-CSRF-Token', tok);
+            opts.headers = hdrs;
+          }
+        }
+      } catch(e){}
+    }
+    const r = await _f(input, opts);
     if(r.status === 401){ window.location.href = '/login'; return r; }
     return r;
   };
@@ -2987,8 +3022,18 @@ if _DUCK_SRC.exists():
 
 load_dotenv()
 
+_INSECURE_DEFAULT_SECRET = "dev-only-insecure-key"
+_MIN_PROD_SECRET_LEN     = 16
+_SAFE_ID_RE              = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_MAX_JSON_UPLOAD_BYTES   = 10 * 1024 * 1024
+_MAX_ZIP_UPLOAD_BYTES    = 25 * 1024 * 1024
+_MAX_ZIP_ENTRY_BYTES     = 15 * 1024 * 1024
+_MAX_ZIP_UNCOMPRESSED    = 50 * 1024 * 1024
+_MAX_ZIP_ENTRIES         = 500
+_UPLOAD_CHUNK_SIZE       = 64 * 1024
+
 _GCS_BUCKET      = os.environ.get("GCS_BUCKET")
-_SECRET_KEY      = os.environ.get("SECRET_KEY", "dev-only-insecure-key")
+_SECRET_KEY      = os.environ.get("SECRET_KEY", _INSECURE_DEFAULT_SECRET)
 _ADMIN_SECRET    = os.environ.get("ADMIN_SECRET", "")
 _GOOGLE_MAPS_KEY = os.environ.get("GOOGLE_MAPS_KEY", "")
 _ANTHROPIC_KEY   = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -2999,6 +3044,32 @@ _VIEW_MAX        = 3600 * 4
 _RESET_MAX       = 3600
 _STORAGE_LOCK    = threading.RLock()
 _VALID_PAY_MODES = ("standard", "gate", "commission", "owner")
+
+
+def _validate_runtime_secrets(secret_key: Optional[str] = None,
+                              is_prod: Optional[bool] = None):
+    prod = bool(os.environ.get("GCS_BUCKET") or os.environ.get("K_SERVICE")) if is_prod is None else bool(is_prod)
+    sec = (_SECRET_KEY if secret_key is None else secret_key) or ""
+    if prod:
+        if not sec.strip() or sec == _INSECURE_DEFAULT_SECRET or len(sec.strip()) < _MIN_PROD_SECRET_LEN:
+            raise RuntimeError(
+                "Refusing to start in production with missing, default, or weak SECRET_KEY "
+                f"(must be at least {_MIN_PROD_SECRET_LEN} characters)."
+            )
+    env_fernet = (os.environ.get("AI_FERNET_KEY") or os.environ.get("FERNET_KEY") or "").strip()
+    if env_fernet:
+        try:
+            Fernet(env_fernet.encode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError("Invalid AI_FERNET_KEY / FERNET_KEY configured.") from exc
+    elif prod:
+        logging.warning(
+            "AI_FERNET_KEY is not set; using domain-separated key derived from SECRET_KEY. "
+            "Configure a dedicated AI_FERNET_KEY in production for key isolation."
+        )
+
+
+_validate_runtime_secrets()
 
 _CLAUDE_MODEL       = "claude-sonnet-4-6"
 _PARSE_MODEL        = "claude-opus-5"
@@ -3117,15 +3188,21 @@ def _mutate_json(path: Path, mutator, driver_id: str = "", default_factory=list,
         return result
 
 
-def _get_fernet() -> Fernet:
-    key_env = os.environ.get("AI_FERNET_KEY") or os.environ.get("FERNET_KEY")
+def _get_fernet() -> MultiFernet:
+    legacy = Fernet(base64.urlsafe_b64encode(hashlib.sha256(_SECRET_KEY.encode("utf-8")).digest()))
+    domain_derived = Fernet(
+        base64.urlsafe_b64encode(
+            hmac.new(_SECRET_KEY.encode("utf-8"), b"taxilog-ai-key-encryption-v1", hashlib.sha256).digest()
+        )
+    )
+    key_env = (os.environ.get("AI_FERNET_KEY") or os.environ.get("FERNET_KEY") or "").strip()
     if key_env:
         try:
-            return Fernet(key_env.encode() if isinstance(key_env, str) else key_env)
-        except Exception:
-            pass
-    derived = base64.urlsafe_b64encode(hashlib.sha256(_SECRET_KEY.encode()).digest())
-    return Fernet(derived)
+            primary = Fernet(key_env.encode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError("Invalid AI_FERNET_KEY / FERNET_KEY configured.") from exc
+        return MultiFernet([primary, domain_derived, legacy])
+    return MultiFernet([domain_derived, legacy])
 
 
 def _encrypt_key(raw_key: str) -> str:
@@ -3510,13 +3587,56 @@ def _gcs_client():
     return storage.Client()
 
 
+def _validate_safe_id(raw_id: str, label: str = "id") -> str:
+    val = str(raw_id or "")
+    if not _SAFE_ID_RE.match(val):
+        raise HTTPException(400, f"Invalid {label}.")
+    return val
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(413, f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).")
+    return bytes(buf)
+
+
+def _read_zip_entry_bounded(zf: zf_mod.ZipFile, info: zf_mod.ZipInfo,
+                            remaining_budget: int, max_entry_bytes: int = _MAX_ZIP_ENTRY_BYTES) -> bytes:
+    if info.file_size > max_entry_bytes or info.file_size > remaining_budget:
+        raise HTTPException(413, "Backup ZIP entry exceeds maximum allowed uncompressed size.")
+    limit = min(max_entry_bytes, remaining_budget)
+    buf = bytearray()
+    with zf.open(info, "r") as src:
+        while True:
+            chunk = src.read(_UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise HTTPException(413, "Backup ZIP exceeds maximum allowed uncompressed size.")
+    return bytes(buf)
+
+
 def _blob(name: str, driver_id: str = "") -> str:
-    return f"{driver_id}/{name}" if driver_id else name
+    if driver_id:
+        safe_id = _validate_safe_id(driver_id, "driver_id")
+        return f"{safe_id}/{name}"
+    return name
 
 
 def _local(path: Path, driver_id: str = "") -> Path:
     if driver_id:
-        p = path.parent / driver_id / path.name
+        safe_id = _validate_safe_id(driver_id, "driver_id")
+        root = path.parent.resolve()
+        p = (path.parent / safe_id / path.name).resolve()
+        if not p.is_relative_to(root):
+            raise HTTPException(400, "Invalid driver_id.")
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
     return path
@@ -3581,6 +3701,13 @@ def _write_users(users: list):
         _atomic_write_json(DATA_DIR / "users.json", users)
 
 
+def _user_session_version(user: dict) -> int:
+    try:
+        return max(1, int(user.get("session_version") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _get_auth_ctx(request: Request) -> Optional[AuthCtx]:
     token = request.cookies.get("txl_sess")
     if not token:
@@ -3590,18 +3717,38 @@ def _get_auth_ctx(request: Request) -> Optional[AuthCtx]:
     except Exception:
         return None
     if isinstance(payload, str):
-        return AuthCtx(user_id=payload, role="driver", effective_id=payload,
-                       is_impersonating=False, viewed_name="")
-    uid  = payload.get("uid", "")
-    role = payload.get("role", "driver")
+        uid = payload
+        cookie_sv = 1
+    elif isinstance(payload, dict):
+        uid = str(payload.get("uid") or "")
+        try:
+            cookie_sv = int(payload.get("sv") or 1)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
     if not uid:
         return None
+    users = _read_users()
+    user = next((u for u in users if u.get("id") == uid), None)
+    if not user or not user.get("active", True):
+        return None
+    if cookie_sv != _user_session_version(user):
+        return None
+    role = user.get("role", "driver")
     view_ctx = None
     if role == "admin":
         vtoken = request.cookies.get("txl_view")
         if vtoken:
             try:
-                view_ctx = _signer.loads(vtoken, max_age=_VIEW_MAX)
+                cand = _signer.loads(vtoken, max_age=_VIEW_MAX)
+                if isinstance(cand, dict) and cand.get("driver_id"):
+                    target_drv = next(
+                        (u for u in users if u.get("id") == cand.get("driver_id") and u.get("role", "driver") == "driver"),
+                        None,
+                    )
+                    if target_drv:
+                        view_ctx = cand
             except Exception:
                 view_ctx = None
     if view_ctx:
@@ -3610,10 +3757,27 @@ def _get_auth_ctx(request: Request) -> Optional[AuthCtx]:
     return AuthCtx(user_id=uid, role=role, effective_id=uid, is_impersonating=False, viewed_name="")
 
 
-def _set_cookie(response: Response, user_id: str, role: str = "driver"):
-    token = _signer.dumps({"uid": user_id, "role": role})
+def _set_csrf_cookie(response: Response, token: Optional[str] = None) -> str:
+    tok = token or secrets.token_urlsafe(32)
+    response.set_cookie("txl_csrf", tok, max_age=_SESSION_MAX,
+                        httponly=False, samesite="lax", secure=bool(_GCS_BUCKET))
+    return tok
+
+
+def _get_or_create_csrf_token(request: Request) -> str:
+    existing = getattr(request.state, "csrf_token", None)
+    if existing:
+        return existing
+    tok = request.cookies.get("txl_csrf") or secrets.token_urlsafe(32)
+    request.state.csrf_token = tok
+    return tok
+
+
+def _set_cookie(response: Response, user_id: str, role: str = "driver", session_version: int = 1):
+    token = _signer.dumps({"uid": user_id, "role": role, "sv": int(session_version)})
     response.set_cookie("txl_sess", token, max_age=_SESSION_MAX,
                         httponly=True, samesite="lax", secure=bool(_GCS_BUCKET))
+    _set_csrf_cookie(response)
 
 
 def _set_view_cookie(response: Response, driver_id: str, driver_name: str):
@@ -3625,6 +3789,7 @@ def _set_view_cookie(response: Response, driver_id: str, driver_name: str):
 def _clear_cookie(response: Response):
     response.delete_cookie("txl_sess")
     response.delete_cookie("txl_view")
+    response.delete_cookie("txl_csrf")
 
 
 def _ctx_tmpl(ctx: Optional[AuthCtx]) -> dict:
@@ -3829,7 +3994,58 @@ def _pdf_response(buf, filename: str):
 # FASTAPI APP + ROUTES
 # ════════════════════════════════════════════════════════════════
 
-app = FastAPI(title="TaxiLog v2")
+async def _verify_csrf(request: Request):
+    if request.method.upper() in ("GET", "HEAD", "OPTIONS", "TRACE"):
+        return
+
+    # 1. Browser Fetch Metadata check
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        raise HTTPException(403, "CSRF validation failed (cross-site request).")
+
+    # 2. Origin / Referer same-origin verification
+    expected_host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+    ).split(",")[0].strip().lower()
+    expected_proto = (
+        request.headers.get("x-forwarded-proto")
+        or request.url.scheme
+    ).split(",")[0].strip().lower()
+
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            raise HTTPException(403, "CSRF validation failed (null origin).")
+        parsed = urlparse(origin)
+        if parsed.netloc.lower() != expected_host or (expected_proto == "https" and parsed.scheme.lower() != "https"):
+            raise HTTPException(403, "CSRF validation failed (origin mismatch).")
+    elif referer:
+        parsed = urlparse(referer)
+        if parsed.netloc.lower() != expected_host or (expected_proto == "https" and parsed.scheme.lower() != "https"):
+            raise HTTPException(403, "CSRF validation failed (referer mismatch).")
+
+    # 3. Double-submit CSRF token check (required on all authenticated mutating requests,
+    #    and on unauthenticated form posts when a CSRF cookie has already been issued)
+    has_session = bool(request.cookies.get("txl_sess"))
+    cookie_csrf = request.cookies.get("txl_csrf") or ""
+    if not has_session and not cookie_csrf:
+        return
+
+    submitted = (request.headers.get("x-csrf-token") or "").strip()
+    if not submitted:
+        ctype = (request.headers.get("content-type") or "").lower()
+        if ctype.startswith("application/x-www-form-urlencoded"):
+            form = await request.form()
+            submitted = str(form.get("csrf_token") or "").strip()
+
+    if not cookie_csrf or not submitted or not hmac.compare_digest(cookie_csrf, submitted):
+        raise HTTPException(403, "CSRF validation failed.")
+
+
+app = FastAPI(title="TaxiLog v2", dependencies=[Depends(_verify_csrf)])
 app.mount("/static", StaticFiles(directory=str((BASE_DIR / "static").resolve())), name="static")
 templates = Jinja2Templates(directory=str((BASE_DIR / "templates").resolve()))
 
@@ -3840,12 +4056,18 @@ async def _storage_error_handler(request: Request, exc: StorageError):
 
 
 def _tmpl(name, request, ctx):
+    csrf_tok = _get_or_create_csrf_token(request)
+    full_ctx = {**ctx, "csrf_token": csrf_tok}
     params = list(_inspect.signature(templates.TemplateResponse).parameters)
     if params[0] == "self":
         params = params[1:]
     if params[0] == "request":
-        return templates.TemplateResponse(request, name, ctx)
-    return templates.TemplateResponse(name, {"request": request, **ctx})
+        resp = templates.TemplateResponse(request, name, full_ctx)
+    else:
+        resp = templates.TemplateResponse(name, {"request": request, **full_ctx})
+    if request.cookies.get("txl_csrf") != csrf_tok:
+        _set_csrf_cookie(resp, csrf_tok)
+    return resp
 
 
 def _auth(request: Request) -> str:
@@ -3913,7 +4135,7 @@ async def login_submit(request: Request, username: str = Form(...), password: st
         return _tmpl("login.html", request, {"error": "This account has been deactivated.", "allow_register": True})
     role = user.get("role", "driver")
     resp = RedirectResponse("/admin" if role == "admin" else "/", status_code=303)
-    _set_cookie(resp, user["id"], role)
+    _set_cookie(resp, user["id"], role, _user_session_version(user))
     return resp
 
 
@@ -3945,7 +4167,7 @@ async def register_submit(request: Request, username: str = Form(...),
             return cur_users, (None, len(cur_users) == 0)
         is_first_local = len(cur_users) == 0
         rec = {"id": str(uuid.uuid4()), "username": username, "password_hash": pw_hash,
-               "role": "driver", "active": True, "created_at": _utc_now()}
+               "role": "driver", "active": True, "session_version": 1, "created_at": _utc_now()}
         cur_users.append(rec)
         return cur_users, (rec, is_first_local)
 
@@ -3955,7 +4177,7 @@ async def register_submit(request: Request, username: str = Form(...),
     if is_first:
         _migrate_flat_data(new_user["id"])
     resp = RedirectResponse("/setup", status_code=303)
-    _set_cookie(resp, new_user["id"], "driver")
+    _set_cookie(resp, new_user["id"], "driver", 1)
     return resp
 
 
@@ -3983,10 +4205,14 @@ async def change_password(request: Request):
         if not user or not _check_pw(cur_pw, user["password_hash"]):
             raise HTTPException(400, "Current password is incorrect.")
         user["password_hash"] = new_hash
-        return users, True
+        new_sv = _user_session_version(user) + 1
+        user["session_version"] = new_sv
+        return users, (user.get("role", "driver"), new_sv)
 
-    _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
-    return {"ok": True}
+    role, new_sv = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
+    resp = JSONResponse({"ok": True})
+    _set_cookie(resp, ctx.user_id, role, new_sv)
+    return resp
 
 
 @app.get("/admin/reset", response_class=HTMLResponse)
@@ -4042,6 +4268,7 @@ async def reset_password_post(request: Request, token: str = Form(...),
         if not user:
             return users, False
         user["password_hash"] = new_hash
+        user["session_version"] = _user_session_version(user) + 1
         return users, True
 
     updated = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
@@ -4077,7 +4304,7 @@ async def admin_register_submit(request: Request, username: str = Form(...), pas
         if any(u["username"].lower() == username.lower() for u in users):
             return users, None
         rec = {"id": str(uuid.uuid4()), "username": username, "password_hash": pw_hash,
-               "role": "admin", "active": True, "created_at": _utc_now()}
+               "role": "admin", "active": True, "session_version": 1, "created_at": _utc_now()}
         users.append(rec)
         return users, rec
 
@@ -4085,7 +4312,7 @@ async def admin_register_submit(request: Request, username: str = Form(...), pas
     if not new_user:
         return _tmpl("admin_register.html", request, {"error": "Username already taken."})
     resp = RedirectResponse("/admin", status_code=303)
-    _set_cookie(resp, new_user["id"], "admin")
+    _set_cookie(resp, new_user["id"], "admin", 1)
     return resp
 
 
@@ -4214,7 +4441,7 @@ async def admin_create_admin(request: Request, username: str = Form(...),
         if any(u["username"].lower() == username.lower() for u in users):
             return users, False
         users.append({"id": str(uuid.uuid4()), "username": username, "password_hash": pw_hash,
-                      "role": "admin", "active": True, "created_at": _utc_now()})
+                      "role": "admin", "active": True, "session_version": 1, "created_at": _utc_now()})
         return users, True
 
     created = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
@@ -4226,6 +4453,7 @@ async def admin_create_admin(request: Request, username: str = Form(...),
 @app.post("/admin/driver/{driver_id}/reset")
 async def admin_driver_reset(driver_id: str, request: Request):
     _require_admin(request)
+    driver_id = _validate_safe_id(driver_id, "driver_id")
     user = next((u for u in _read_users() if u["id"] == driver_id), None)
     if not user:
         raise HTTPException(404, "Driver not found")
@@ -4235,9 +4463,10 @@ async def admin_driver_reset(driver_id: str, request: Request):
     return RedirectResponse(f"/admin?reset_url={quote(reset_url)}&reset_for={quote(user['username'])}", status_code=303)
 
 
-@app.get("/admin/view/{driver_id}")
+@app.post("/admin/view/{driver_id}")
 async def admin_view_driver(driver_id: str, request: Request):
     _require_admin(request)
+    driver_id = _validate_safe_id(driver_id, "driver_id")
     user = next((u for u in _read_users() if u["id"] == driver_id and u.get("role", "driver") == "driver"), None)
     if not user:
         raise HTTPException(404, "Driver not found")
@@ -4260,6 +4489,7 @@ async def admin_exit_view(request: Request):
 @app.post("/admin/deactivate/{user_id}")
 async def admin_deactivate(user_id: str, request: Request):
     ctx = _require_admin(request)
+    user_id = _validate_safe_id(user_id, "user_id")
     if user_id == ctx.user_id:
         raise HTTPException(400, "Cannot deactivate yourself.")
 
@@ -4268,6 +4498,7 @@ async def admin_deactivate(user_id: str, request: Request):
         if not user:
             raise HTTPException(404, "Not found")
         user["active"] = False
+        user["session_version"] = _user_session_version(user) + 1
         return users, None
 
     _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
@@ -4277,6 +4508,7 @@ async def admin_deactivate(user_id: str, request: Request):
 @app.post("/admin/reactivate/{user_id}")
 async def admin_reactivate(user_id: str, request: Request):
     _require_admin(request)
+    user_id = _validate_safe_id(user_id, "user_id")
 
     def _mut(users):
         user = next((u for u in users if u["id"] == user_id), None)
@@ -4292,6 +4524,7 @@ async def admin_reactivate(user_id: str, request: Request):
 @app.post("/admin/delete/{user_id}")
 async def admin_delete(user_id: str, request: Request):
     ctx = _require_admin(request)
+    user_id = _validate_safe_id(user_id, "user_id")
     if user_id == ctx.user_id:
         raise HTTPException(400, "Cannot delete yourself.")
     users = _read_users()
@@ -4303,7 +4536,10 @@ async def admin_delete(user_id: str, request: Request):
         for blob in list(bucket.list_blobs(prefix=f"{user_id}/")):
             blob.delete()
     else:
-        d = DATA_DIR / user_id
+        root = DATA_DIR.resolve()
+        d = (DATA_DIR / user_id).resolve()
+        if not d.is_relative_to(root):
+            raise HTTPException(400, "Invalid user_id.")
         if d.exists():
             shutil.rmtree(d)
 
@@ -4428,29 +4664,50 @@ async def admin_restore_all(request: Request, file: UploadFile = File(...)):
     file_map = {"pickups.json": (PICKUPS_F, True), "customers.json": (CUSTOMERS_F, True),
                 "expenses.json": (EXPENSES_F, True), "shifts.json": (SHIFTS_F, True),
                 "profile.json": (PROFILE_F, False)}
+    raw = await _read_upload_bounded(file, _MAX_ZIP_UPLOAD_BYTES)
     try:
-        raw = await file.read()
         with zf_mod.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_ZIP_ENTRIES:
+                raise HTTPException(400, "Backup ZIP contains too many entries.")
+            remaining = _MAX_ZIP_UNCOMPRESSED
             restored = []
-            if "users.json" in zf.namelist():
-                users = json.loads(zf.read("users.json").decode())
+            by_name = {info.filename: info for info in infos}
+            if "users.json" in by_name:
+                raw_users = _read_zip_entry_bounded(zf, by_name["users.json"], remaining)
+                remaining -= len(raw_users)
+                users = json.loads(raw_users.decode("utf-8"))
                 if not isinstance(users, list):
                     raise HTTPException(400, "users.json must be an array")
+                for u in users:
+                    if not isinstance(u, dict) or not u.get("id"):
+                        raise HTTPException(400, "users.json contains invalid user record")
+                    _validate_safe_id(str(u["id"]), "user_id")
                 _write_users(users)
                 restored.append("users.json")
-            for entry in zf.namelist():
+            for info in infos:
+                if info.is_dir() or info.filename == "users.json":
+                    continue
+                entry = info.filename
+                if "\\" in entry or entry.startswith("/") or ".." in entry.split("/"):
+                    raise HTTPException(400, f"Invalid path in backup ZIP: {entry}")
                 parts = entry.split("/")
                 if len(parts) != 2 or parts[1] not in file_map:
                     continue
+                driver_id = _validate_safe_id(parts[0], "driver_id")
                 path, expect_list = file_map[parts[1]]
-                parsed = json.loads(zf.read(entry).decode())
+                raw_entry = _read_zip_entry_bounded(zf, info, remaining)
+                remaining -= len(raw_entry)
+                parsed = json.loads(raw_entry.decode("utf-8"))
                 if expect_list and not isinstance(parsed, list):
                     raise HTTPException(400, f"{entry}: expected array")
                 if not expect_list and not isinstance(parsed, dict):
                     raise HTTPException(400, f"{entry}: expected object")
-                _write(path, parsed, parts[0])
+                _write(path, parsed, driver_id)
                 restored.append(entry)
-    except (zf_mod.BadZipFile, json.JSONDecodeError):
+    except HTTPException:
+        raise
+    except (zf_mod.BadZipFile, json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(400, "Invalid backup ZIP")
     return {"ok": True, "restored": restored}
 
@@ -5006,21 +5263,30 @@ async def backup_all(request: Request):
 @app.post("/api/restore/all")
 async def restore_all(request: Request, file: UploadFile = File(...)):
     did = _auth_write(request)
+    raw = await _read_upload_bounded(file, _MAX_ZIP_UPLOAD_BYTES)
     try:
-        raw = await file.read()
         with zf_mod.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_ZIP_ENTRIES:
+                raise HTTPException(400, "Backup ZIP contains too many entries.")
+            by_name = {info.filename: info for info in infos}
+            remaining = _MAX_ZIP_UNCOMPRESSED
             restored = []
             for name, (path, expect_list) in _BACKUP_FILES.items():
                 fname = f"{name}.json"
-                if fname in zf.namelist():
-                    parsed = json.loads(zf.read(fname).decode())
+                if fname in by_name:
+                    raw_entry = _read_zip_entry_bounded(zf, by_name[fname], remaining)
+                    remaining -= len(raw_entry)
+                    parsed = json.loads(raw_entry.decode("utf-8"))
                     if expect_list and not isinstance(parsed, list):
                         raise HTTPException(400, f"{fname}: expected JSON array")
                     if not expect_list and not isinstance(parsed, dict):
                         raise HTTPException(400, f"{fname}: expected JSON object")
                     _write(path, parsed, did)
                     restored.append(fname)
-    except (zf_mod.BadZipFile, json.JSONDecodeError):
+    except HTTPException:
+        raise
+    except (zf_mod.BadZipFile, json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(400, "Invalid backup ZIP")
     return {"ok": True, "restored": restored}
 
@@ -5035,8 +5301,9 @@ def _register_backup_pair(name: str, path: Path, expect_list: bool):
 
     async def _rst(request: Request, file: UploadFile = File(...)):
         did = _auth_write(request)
+        raw = await _read_upload_bounded(file, _MAX_JSON_UPLOAD_BYTES)
         try:
-            data = json.loads(await file.read())
+            data = json.loads(raw.decode("utf-8"))
         except Exception:
             raise HTTPException(400, "Invalid JSON file")
         if expect_list and not isinstance(data, list):

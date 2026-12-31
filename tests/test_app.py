@@ -79,9 +79,19 @@ def _create_user(client, username="driver1", password="password123", role="drive
     return uid
 
 
+def _sync_csrf(client):
+    tok = client.cookies.get("txl_csrf")
+    if tok:
+        client.headers["X-CSRF-Token"] = tok
+    else:
+        client.headers.pop("X-CSRF-Token", None)
+
+
 def _login(client, username="driver1", password="password123"):
+    _sync_csrf(client)
     resp = client.post("/login", data={"username": username, "password": password}, follow_redirects=False)
     assert resp.status_code == 303
+    _sync_csrf(client)
     return resp
 
 
@@ -680,12 +690,16 @@ def test_password_reset_token_persisted_and_single_use(client):
 
     # Open reset form and submit new password
     client.post("/logout")
+    _sync_csrf(client)
     get_resp = client.get(f"/reset-password?token={token}")
     assert get_resp.status_code == 200
     assert 'name="new_password"' in get_resp.text
+    csrf_tok = client.cookies.get("txl_csrf")
+    assert csrf_tok and f'name="csrf_token" value="{csrf_tok}"' in get_resp.text
 
     post_resp = client.post("/reset-password", data={
-        "token": token, "new_password": "newpassword123", "new_password2": "newpassword123",
+        "csrf_token": csrf_tok, "token": token,
+        "new_password": "newpassword123", "new_password2": "newpassword123",
     }, follow_redirects=False)
     assert post_resp.status_code == 303
     assert post_resp.headers["location"] == "/login?reset=1"
@@ -881,9 +895,12 @@ def test_username_stripping_and_impersonation_readonly_ui(client):
         "username": "  spaced_driver  ", "password": "password123", "confirm": "password123",
     }, follow_redirects=False)
     assert reg.status_code == 303
+    _sync_csrf(client)
     client.post("/logout")
+    _sync_csrf(client)
     login = client.post("/login", data={"username": "spaced_driver ", "password": "password123"}, follow_redirects=False)
     assert login.status_code == 303
+    _sync_csrf(client)
 
     # Impersonation hides writable modal buttons and redirects /setup
     users = main._read_users()
@@ -891,7 +908,7 @@ def test_username_stripping_and_impersonation_readonly_ui(client):
     main._write(main.PROFILE_F, {"driver_name": "Spaced Driver", "pay_mode": "standard"}, did)
     _create_user(client, "admin1", role="admin")
     _login(client, "admin1")
-    view_resp = client.get(f"/admin/view/{did}", follow_redirects=False)
+    view_resp = client.post(f"/admin/view/{did}", follow_redirects=False)
     assert view_resp.status_code == 303
 
     idx = client.get("/")
@@ -902,5 +919,196 @@ def test_username_stripping_and_impersonation_readonly_ui(client):
     setup_resp = client.get("/setup", follow_redirects=False)
     assert setup_resp.status_code == 303
     assert setup_resp.headers["location"] == "/"
+
+
+# ════════════════════════════════════════════════════════════════
+# 12. High-Priority Security Hardening Tests (Items #1-#4)
+# ════════════════════════════════════════════════════════════════
+
+def test_session_revoked_on_deactivate_delete_and_password_change():
+    # Create admin + driver
+    admin_client = TestClient(app)
+    driver_c1 = TestClient(app)
+    driver_c2 = TestClient(app)
+
+    _create_user(admin_client, "admin1", role="admin")
+    did = _create_user(admin_client, "driver1", password="oldpassword", role="driver")
+    _login(admin_client, "admin1")
+    _login(driver_c1, "driver1", password="oldpassword")
+    _login(driver_c2, "driver1", password="oldpassword")
+
+    # Both driver sessions work initially
+    assert driver_c1.get("/api/pickups").status_code == 200
+    assert driver_c2.get("/api/pickups").status_code == 200
+
+    # Changing password in session 1 keeps session 1 alive (refreshed cookie) and revokes session 2
+    chg = driver_c1.post("/api/change-password", json={
+        "current_password": "oldpassword", "new_password": "newpassword1",
+    })
+    assert chg.status_code == 200
+    _sync_csrf(driver_c1)
+    assert driver_c1.get("/api/pickups").status_code == 200
+    assert driver_c2.get("/api/pickups").status_code == 401
+
+    # Deactivating driver immediately revokes session 1
+    deact = admin_client.post(f"/admin/deactivate/{did}", follow_redirects=False)
+    assert deact.status_code == 303
+    assert driver_c1.get("/api/pickups").status_code == 401
+    assert driver_c1.get("/", follow_redirects=False).status_code == 303
+
+    # Even after reactivating, old pre-deactivation cookie stays invalid (session_version bumped)
+    react = admin_client.post(f"/admin/reactivate/{did}", follow_redirects=False)
+    assert react.status_code == 303
+    assert driver_c1.get("/api/pickups").status_code == 401
+
+    # Re-login works, then password reset revokes the active session
+    _login(driver_c1, "driver1", password="newpassword1")
+    assert driver_c1.get("/api/pickups").status_code == 200
+    rst = admin_client.post(f"/admin/driver/{did}/reset", follow_redirects=False)
+    assert rst.status_code == 303
+    from urllib.parse import parse_qs, urlparse
+    reset_url = parse_qs(urlparse(rst.headers["location"]).query)["reset_url"][0]
+    tok = parse_qs(urlparse(reset_url).query)["token"][0]
+    reset_client = TestClient(app)
+    r_post = reset_client.post("/reset-password", data={
+        "token": tok, "new_password": "resetpassword2", "new_password2": "resetpassword2",
+    }, follow_redirects=False)
+    assert r_post.status_code == 303
+    assert driver_c1.get("/api/pickups").status_code == 401
+
+    # Deleting user invalidates active session
+    _login(driver_c1, "driver1", password="resetpassword2")
+    assert driver_c1.get("/api/pickups").status_code == 200
+    admin_client.post(f"/admin/deactivate/{did}", follow_redirects=False)
+    del_resp = admin_client.post(f"/admin/delete/{did}", follow_redirects=False)
+    assert del_resp.status_code == 303
+    assert driver_c1.get("/api/pickups").status_code == 401
+
+
+def test_production_secret_validation_and_fernet_isolation(monkeypatch):
+    from cryptography.fernet import Fernet
+
+    # Production refuses missing, default, or short SECRET_KEY
+    for bad in ("", "   ", main._INSECURE_DEFAULT_SECRET, "short-secret"):
+        with pytest.raises(RuntimeError, match="SECRET_KEY"):
+            main._validate_runtime_secrets(secret_key=bad, is_prod=True)
+
+    # Strong key succeeds in production
+    main._validate_runtime_secrets(secret_key="a-very-strong-production-secret-key-32bytes", is_prod=True)
+
+    # Invalid AI_FERNET_KEY fails fast instead of silently downgrading
+    monkeypatch.setenv("AI_FERNET_KEY", "not-a-valid-fernet-key")
+    with pytest.raises(RuntimeError, match="AI_FERNET_KEY"):
+        main._validate_runtime_secrets(secret_key="a-very-strong-production-secret-key-32bytes", is_prod=True)
+    with pytest.raises(RuntimeError, match="AI_FERNET_KEY"):
+        main._get_fernet()
+
+    # Backwards-compatible decryption of legacy SECRET_KEY ciphertext when migrating to AI_FERNET_KEY
+    import base64
+    import hashlib
+    legacy_fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(main._SECRET_KEY.encode("utf-8")).digest()))
+    legacy_ct = legacy_fernet.encrypt(b"AIzaLegacyStoredKey").decode("utf-8")
+    dedicated_key = Fernet.generate_key().decode("utf-8")
+    monkeypatch.setenv("AI_FERNET_KEY", dedicated_key)
+    assert _decrypt_key(legacy_ct) == "AIzaLegacyStoredKey"
+    new_ct = _encrypt_key("AIzaNewKey")
+    assert Fernet(dedicated_key.encode("utf-8")).decrypt(new_ct.encode("utf-8")).decode("utf-8") == "AIzaNewKey"
+
+
+def test_backup_restore_blocks_path_traversal_and_oversized_uploads(client, monkeypatch, tmp_path):
+    _create_user(client, "admin1", role="admin")
+    _login(client, "admin1")
+
+    # Path traversal in fleet ZIP restore must be rejected with 400
+    for bad_name in ("../pickups.json", "../../escape/pickups.json", "..\\pickups.json", ".hidden/pickups.json"):
+        buf = io.BytesIO()
+        with zf_mod.ZipFile(buf, "w") as zf:
+            zf.writestr(bad_name, "[]")
+        resp = client.post("/api/admin/restore/all",
+                           files={"file": ("evil.zip", buf.getvalue(), "application/zip")})
+        assert resp.status_code == 400, f"Expected 400 for {bad_name}, got {resp.status_code}"
+
+    # Invalid driver_id in users.json is rejected
+    buf = io.BytesIO()
+    with zf_mod.ZipFile(buf, "w") as zf:
+        zf.writestr("users.json", json.dumps([{"id": "../evil", "username": "x"}]))
+    resp = client.post("/api/admin/restore/all",
+                       files={"file": ("evil_users.zip", buf.getvalue(), "application/zip")})
+    assert resp.status_code == 400
+
+    # _local and _blob reject traversal IDs directly
+    from fastapi import HTTPException
+    for bad_id in ("..", "../outside", "a/b", ".dot", ""):
+        if bad_id:
+            with pytest.raises(HTTPException) as exc:
+                main._local(main.PICKUPS_F, bad_id)
+            assert exc.value.status_code == 400
+            with pytest.raises(HTTPException) as exc2:
+                main._blob("pickups.json", bad_id)
+            assert exc2.value.status_code == 400
+
+    # Bounded ZIP uncompressed size (zip bomb protection) -> 413
+    monkeypatch.setattr(main, "_MAX_ZIP_UNCOMPRESSED", 200)
+    monkeypatch.setattr(main, "_MAX_ZIP_ENTRY_BYTES", 200)
+    bomb = io.BytesIO()
+    with zf_mod.ZipFile(bomb, "w", zf_mod.ZIP_DEFLATED) as zf:
+        zf.writestr("driver123/pickups.json", "[" + ",".join(['{"a":"' + 'x'*50 + '"}']*20) + "]")
+    resp = client.post("/api/admin/restore/all",
+                       files={"file": ("bomb.zip", bomb.getvalue(), "application/zip")})
+    assert resp.status_code == 413
+
+    # Bounded individual JSON upload -> 413
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    monkeypatch.setattr(main, "_MAX_JSON_UPLOAD_BYTES", 100)
+    big_json = ("[" + ",".join(['{"x":1}'] * 50) + "]").encode("utf-8")
+    resp = client.post("/api/restore/pickups",
+                       files={"file": ("big.json", big_json, "application/json")})
+    assert resp.status_code == 413
+
+
+def test_csrf_protection_and_post_only_admin_impersonation():
+    # Unauthenticated POST without cookies still returns 401 (ship.sh smoke test compatibility)
+    anon = TestClient(app)
+    assert anon.post("/api/parse-pickup", json={"text": "x"}).status_code == 401
+
+    # Authenticated session requires valid CSRF token on mutating requests
+    c = TestClient(app)
+    _create_user(c, "admin1", role="admin")
+    did = _create_user(c, "driver1", role="driver")
+    _login(c, "admin1")
+
+    # GET /admin/view/{did} is no longer allowed (405)
+    assert c.get(f"/admin/view/{did}", follow_redirects=False).status_code == 405
+
+    # Missing CSRF token -> 403
+    c.headers.pop("X-CSRF-Token", None)
+    assert c.post(f"/admin/view/{did}", follow_redirects=False).status_code == 403
+    assert c.post("/api/admin/ai/test", json={"provider": "gemini"}).status_code == 403
+
+    # Wrong CSRF token -> 403
+    assert c.post(f"/admin/view/{did}", headers={"X-CSRF-Token": "wrong-token"}, follow_redirects=False).status_code == 403
+
+    # Cross-site Sec-Fetch-Site or Origin -> 403 even with valid CSRF token
+    tok = c.cookies.get("txl_csrf")
+    assert tok
+    assert c.post(
+        f"/admin/view/{did}",
+        headers={"X-CSRF-Token": tok, "Sec-Fetch-Site": "cross-site"},
+        follow_redirects=False,
+    ).status_code == 403
+    assert c.post(
+        f"/admin/view/{did}",
+        headers={"X-CSRF-Token": tok, "Origin": "https://evil.example"},
+        follow_redirects=False,
+    ).status_code == 403
+
+    # Valid HTML form submission with hidden csrf_token field succeeds
+    admin_html = c.get("/admin").text
+    assert f'name="csrf_token" value="{tok}"' in admin_html
+    assert f'action="/admin/view/{did}" method="post"' in admin_html
+    ok_resp = c.post(f"/admin/view/{did}", data={"csrf_token": tok}, follow_redirects=False)
+    assert ok_resp.status_code == 303
+
 
 
