@@ -13,21 +13,26 @@ import hashlib
 import inspect as _inspect
 import io
 import json
+import math
 import os
 import shutil
+import tempfile
+import threading
+import time
 import uuid
 import zipfile as zf_mod
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
+from xml.sax.saxutils import escape as _xml_escape
 
 import bcrypt as _bcrypt_lib
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
@@ -264,11 +269,14 @@ BASE_HTML = r"""<!DOCTYPE html>
             <label class="field-label">Date <span class="required">*</span></label>
             <input type="date" id="exp_date" class="field-input mono" required onchange="loadExpenses()">
           </div>
+          {% if not is_impersonating %}
           <div class="field-group">
             <label class="field-label">Amount ($) <span class="required">*</span></label>
             <input type="number" id="exp_amount" class="field-input mono" step="0.01" min="0" required placeholder="0.00">
           </div>
+          {% endif %}
         </div>
+        {% if not is_impersonating %}
         <div class="field-group">
           <label class="field-label">Category <span class="required">*</span></label>
           <select id="exp_category" class="field-input" required>
@@ -283,6 +291,7 @@ BASE_HTML = r"""<!DOCTYPE html>
           <input type="text" id="exp_notes" class="field-input" placeholder="Optional">
         </div>
         <button type="submit" class="btn btn-asphalt btn-full">Add Expense</button>
+        {% endif %}
       </form>
       <div id="expenseList" class="expense-list mt-4"></div>
       <div id="expenseTotalBar" class="expense-total-bar" style="display:none">
@@ -307,6 +316,7 @@ BASE_HTML = r"""<!DOCTYPE html>
           <label class="field-label">Date <span class="required">*</span></label>
           <input type="date" id="sh_date" class="field-input mono" required onchange="loadShift()">
         </div>
+        {% if not is_impersonating %}
         <div class="row-2">
           <div class="field-group">
             <label class="field-label">Start Time</label>
@@ -336,6 +346,7 @@ BASE_HTML = r"""<!DOCTYPE html>
           <input type="text" id="sh_notes" class="field-input" placeholder="Optional">
         </div>
         <button type="submit" class="btn btn-asphalt btn-full">Save Shift</button>
+        {% endif %}
       </form>
       <div id="shiftSaved" class="shift-saved mt-4" style="display:none"></div>
     </div>
@@ -654,6 +665,19 @@ DEBRIEF_HTML = r"""{% extends "base.html" %}
     </div>
   </section>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>const IS_READONLY={{ 'true' if is_impersonating else 'false' }};</script>
+<script>
+  (function(){
+    const local = localTodayISO();
+    const endEl = document.getElementById('debriefEnd');
+    if(endEl) endEl.value = local;
+    const startEl = document.getElementById('debriefStart');
+    if(startEl && !startEl.value) startEl.value = local;
+  })();
+</script>
 {% endblock %}
 """
 
@@ -1978,6 +2002,7 @@ async function submitPickup(e){
   e.preventDefault();
   const f = e.target;
   const editId = document.getElementById('edit_pickup_id').value;
+  if(!f.pickup_time.value.trim()){ showToast('Select a pickup time'); return; }
   const meter = parseFloat(f.meter_total.value) || 0;
   const tip   = parseFloat(f.tip.value) || 0;
   const tip2  = parseFloat(f.tip2.value) || 0;
@@ -2013,7 +2038,8 @@ async function submitPickup(e){
     if(ld && data.pickup_date) ld.value = data.pickup_date;
     loadDailyLog();
   } else {
-    showToast('Error saving pickup');
+    const err = await r.json().catch(() => ({}));
+    showToast(err.detail || 'Error saving pickup');
   }
 }
 
@@ -2271,19 +2297,25 @@ async function loadShift(){
 }
 
 function calcShiftStats(){
+  const bar = document.getElementById('shiftStatsBar');
+  if(!bar) return;
+  const milesEl = document.getElementById('shiftMilesVal');
+  const hrsEl = document.getElementById('shiftHoursVal');
+  if(milesEl) milesEl.textContent = '0';
+  if(hrsEl) hrsEl.textContent = '0.0';
   const s = to24h(document.getElementById('sh_start')?.value);
   const e = to24h(document.getElementById('sh_end')?.value);
   const os = parseFloat(document.getElementById('sh_odo_start')?.value) || 0;
   const oe = parseFloat(document.getElementById('sh_odo_end')?.value) || 0;
   let show = false;
-  if(oe > os){ document.getElementById('shiftMilesVal').textContent = Math.round(oe - os); show = true; }
+  if(oe > os){ if(milesEl) milesEl.textContent = Math.round(oe - os); show = true; }
   if(s && e){
     const sm = parseInt(s.split(':')[0],10)*60 + parseInt(s.split(':')[1],10);
     const em = parseInt(e.split(':')[0],10)*60 + parseInt(e.split(':')[1],10);
     let diff = em - sm; if(diff < 0) diff += 1440;
-    document.getElementById('shiftHoursVal').textContent = (diff / 60).toFixed(1); show = true;
+    if(hrsEl) hrsEl.textContent = (diff / 60).toFixed(1); show = true;
   }
-  document.getElementById('shiftStatsBar').style.display = show ? 'grid' : 'none';
+  bar.style.display = show ? 'grid' : 'none';
 }
 async function submitShift(e){
   e.preventDefault();
@@ -2470,11 +2502,11 @@ async function generateDebrief(force){
   const loading = document.getElementById('debriefLoading');
   const result  = document.getElementById('debriefResult');
   const go      = document.getElementById('debriefGo');
-  let url = '/api/debrief?period=' + debriefPeriod + '&force=' + force;
+  let url = '/api/debrief?period=' + debriefPeriod + '&force=' + force + '&local_date=' + encodeURIComponent(localTodayISO());
   if(debriefPeriod === 'custom'){
     const s = document.getElementById('debriefStart').value, e = document.getElementById('debriefEnd').value;
     if(!s || !e){ showToast('Pick start and end dates'); return; }
-    url += '&start=' + s + '&end=' + e;
+    url += '&start=' + encodeURIComponent(s) + '&end=' + encodeURIComponent(e);
   }
   loading.style.display = 'block'; result.style.display = 'none'; go.disabled = true;
   try{
@@ -2492,7 +2524,8 @@ async function generateDebrief(force){
     text.innerHTML = renderMarkdown(d.debrief);
     meta.textContent = d.start + ' → ' + d.end + ' · ' + d.model;
     badge.style.display = d.cached ? 'inline-block' : 'none';
-    regen.style.display = d.cached ? 'inline-block' : 'none';
+    const ro = (typeof IS_READONLY !== 'undefined' && IS_READONLY);
+    regen.style.display = ro ? 'none' : 'inline-block';
   } catch(err){
     loading.style.display = 'none'; go.disabled = false; result.style.display = 'block';
     document.getElementById('debriefText').textContent = 'Network error.';
@@ -2513,7 +2546,9 @@ WAKEUP_JS = r"""/* TaxiLog v2 VM wakeup helper & Service Worker registration */
   var FETCH_DELAY_MS = 600;
   var NAV_DELAY_MS = 500;
   var SKIP_PATHS = ['/api/health', '/api/customers/suggest', '/api/customers/lookup',
-                    '/api/debrief', '/api/ask', '/api/parse-pickup'];
+                    '/api/debrief', '/api/ask', '/api/parse-pickup',
+                    '/api/admin/ai/test', '/api/admin/fleet-report',
+                    '/api/restore/', '/api/admin/restore/'];
 
   // Register Service Worker after load so CigarDuck.gif is cached for future cold starts
   if('serviceWorker' in navigator){
@@ -2652,7 +2687,7 @@ SW_JS = r"""/* TaxiLog v2 Cold-Start Wakeup Service Worker */
 const CACHE_NAME = 'taxilog-wakeup-v1';
 const GIF_URL = '/static/img/CigarDuck.gif';
 const HEALTH_PATH = '/api/health';
-const COLD_START_MS = 450;
+const COLD_START_MS = 1500;
 
 let bypassUntil = 0;
 
@@ -2740,6 +2775,8 @@ const SPLASH_HTML = `<!DOCTYPE html>
     (function(){
       var started = Date.now();
       var done = false;
+      var inFlight = false;
+      var pingTimer = null;
       var statusEl = document.getElementById('wakeStatus');
       var retryBtn = document.getElementById('wakeRetry');
 
@@ -2747,14 +2784,22 @@ const SPLASH_HTML = `<!DOCTYPE html>
         return Math.max(1, Math.round((Date.now() - started) / 1000));
       }
 
+      function schedulePing(ms){
+        clearTimeout(pingTimer);
+        if(!done) pingTimer = setTimeout(ping, ms);
+      }
+
       async function ping(){
-        if(done) return;
+        if(done || inFlight) return;
+        clearTimeout(pingTimer);
+        pingTimer = null;
         if(!navigator.onLine){
           statusEl.textContent = 'Offline \u2014 waiting for connection\u2026';
           retryBtn.style.display = 'inline-flex';
-          setTimeout(ping, 2000);
+          schedulePing(2000);
           return;
         }
+        inFlight = true;
         try {
           var ctrl = new AbortController();
           var t = setTimeout(function(){ ctrl.abort(); }, 15000);
@@ -2762,6 +2807,7 @@ const SPLASH_HTML = `<!DOCTYPE html>
           clearTimeout(t);
           if(r.ok){
             done = true;
+            clearInterval(tickTimer);
             statusEl.textContent = 'Ready! Opening TaxiLog\u2026';
             if(navigator.serviceWorker && navigator.serviceWorker.controller){
               navigator.serviceWorker.controller.postMessage({ type: 'WAKE_READY' });
@@ -2770,19 +2816,24 @@ const SPLASH_HTML = `<!DOCTYPE html>
             return;
           }
         } catch(e){}
+        finally {
+          inFlight = false;
+        }
         var sec = elapsed();
         statusEl.textContent = 'Still starting up (' + sec + 's)\u2026';
         if(sec >= 20) retryBtn.style.display = 'inline-flex';
-        setTimeout(ping, 1200);
+        schedulePing(1200);
       }
 
       window.retryNow = function(){
+        clearTimeout(pingTimer);
+        pingTimer = null;
         retryBtn.style.display = 'none';
         statusEl.textContent = 'Reconnecting\u2026';
         ping();
       };
 
-      setInterval(function(){
+      var tickTimer = setInterval(function(){
         if(!done && navigator.onLine){
           var sec = elapsed();
           if(sec >= 2) statusEl.textContent = 'Starting server (' + sec + 's)\u2026';
@@ -2863,6 +2914,7 @@ self.addEventListener('fetch', (event) => {
   if(req.mode === 'navigate'
      && !url.pathname.startsWith('/api/')
      && !url.pathname.startsWith('/static/')
+     && !url.pathname.startsWith('/admin/view/')
      && url.pathname !== '/sw.js'){
     if(Date.now() < bypassUntil){
       event.respondWith(fetch(req));
@@ -2945,12 +2997,124 @@ _signer          = URLSafeTimedSerializer(_SECRET_KEY)
 _SESSION_MAX     = 86400 * 30
 _VIEW_MAX        = 3600 * 4
 _RESET_MAX       = 3600
-_reset_tokens: dict[str, str] = {}
+_STORAGE_LOCK    = threading.RLock()
+_VALID_PAY_MODES = ("standard", "gate", "commission", "owner")
 
 _CLAUDE_MODEL       = "claude-sonnet-4-6"
 _PARSE_MODEL        = "claude-opus-5"
 _GEMINI_DEBRIEF_MOD = "gemini-3.8-flash"
 _GEMINI_PARSE_MOD   = "gemini-3.5-flash-lite"
+
+
+class StorageError(RuntimeError):
+    """Raised when persistent storage cannot be read or updated safely."""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _atomic_write_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _is_gcs_not_found(exc: Exception) -> bool:
+    try:
+        from google.api_core.exceptions import NotFound
+        if isinstance(exc, NotFound):
+            return True
+    except Exception:
+        pass
+    return exc.__class__.__name__ == "NotFound" or getattr(exc, "code", None) == 404
+
+
+def _is_gcs_precondition_failed(exc: Exception) -> bool:
+    try:
+        from google.api_core.exceptions import PreconditionFailed
+        if isinstance(exc, PreconditionFailed):
+            return True
+    except Exception:
+        pass
+    return exc.__class__.__name__ == "PreconditionFailed" or getattr(exc, "code", None) == 412
+
+
+def _gcs_read_json(blob_name: str, default_factory):
+    try:
+        blob = _gcs_client().bucket(_GCS_BUCKET).blob(blob_name)
+        raw = blob.download_as_text()
+        return json.loads(raw)
+    except Exception as exc:
+        if _is_gcs_not_found(exc):
+            return default_factory()
+        raise StorageError(f"Unable to read {blob_name} from cloud storage.") from exc
+
+
+def _gcs_write_json(blob_name: str, data, if_generation_match: Optional[int] = None):
+    try:
+        blob = _gcs_client().bucket(_GCS_BUCKET).blob(blob_name)
+        payload = json.dumps(data, indent=2, default=str)
+        if if_generation_match is None:
+            blob.upload_from_string(payload, content_type="application/json")
+        else:
+            blob.upload_from_string(payload, content_type="application/json",
+                                    if_generation_match=if_generation_match)
+    except Exception as exc:
+        if _is_gcs_precondition_failed(exc):
+            raise
+        raise StorageError(f"Unable to write {blob_name} to cloud storage.") from exc
+
+
+def _mutate_json(path: Path, mutator, driver_id: str = "", default_factory=list, blob_name: Optional[str] = None):
+    """Safely perform an atomic read-modify-write locally or with GCS generation locking."""
+    bname = blob_name or _blob(path.name, driver_id)
+    if _GCS_BUCKET:
+        for _ in range(3):
+            blob = _gcs_client().bucket(_GCS_BUCKET).blob(bname)
+            try:
+                raw = blob.download_as_text()
+                gen = blob.generation if blob.generation is not None else None
+                data = json.loads(raw)
+            except Exception as exc:
+                if _is_gcs_not_found(exc):
+                    gen = 0
+                    data = default_factory()
+                else:
+                    raise StorageError(f"Unable to read {bname} from cloud storage.") from exc
+            new_data, result = mutator(data)
+            try:
+                _gcs_write_json(bname, new_data, if_generation_match=gen)
+                return result
+            except Exception as exc:
+                if _is_gcs_precondition_failed(exc):
+                    continue
+                raise
+        raise StorageError(f"Concurrent update conflict on {bname}; please retry.")
+    with _STORAGE_LOCK:
+        p = _local(path, driver_id)
+        if p.exists():
+            try:
+                with open(p, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as exc:
+                raise StorageError(f"Unable to read {p.name} from local storage.") from exc
+        else:
+            data = default_factory()
+        new_data, result = mutator(data)
+        _atomic_write_json(p, new_data)
+        return result
 
 
 def _get_fernet() -> Fernet:
@@ -2982,20 +3146,16 @@ def _decrypt_key(enc_key: str) -> str:
 
 
 def _read_ai_settings() -> dict:
-    data = {}
     if _GCS_BUCKET:
-        try:
-            blob = _gcs_client().bucket(_GCS_BUCKET).blob("ai_settings.json")
-            if blob.exists():
-                data = json.loads(blob.download_as_text())
-        except Exception:
-            data = {}
+        data = _gcs_read_json("ai_settings.json", dict)
     elif AI_SETTINGS_F.exists():
         try:
-            with open(AI_SETTINGS_F) as f:
+            with open(AI_SETTINGS_F, encoding="utf-8") as f:
                 data = json.load(f)
-        except Exception:
-            data = {}
+        except Exception as exc:
+            raise StorageError("Unable to read AI settings.") from exc
+    else:
+        data = {}
     if not isinstance(data, dict):
         data = {}
     if "provider" not in data:
@@ -3012,11 +3172,70 @@ def _read_ai_settings() -> dict:
 
 def _write_ai_settings(settings: dict):
     if _GCS_BUCKET:
-        blob = _gcs_client().bucket(_GCS_BUCKET).blob("ai_settings.json")
-        blob.upload_from_string(json.dumps(settings, indent=2, default=str), content_type="application/json")
+        _gcs_write_json("ai_settings.json", settings)
         return
-    with open(AI_SETTINGS_F, "w") as f:
-        json.dump(settings, f, indent=2, default=str)
+    with _STORAGE_LOCK:
+        _atomic_write_json(AI_SETTINGS_F, settings)
+
+
+def _reset_tokens_path() -> Path:
+    return DATA_DIR / "reset_tokens.json"
+
+
+def _prune_reset_tokens(tokens: dict) -> dict:
+    if not isinstance(tokens, dict):
+        return {}
+    now = time.time()
+    cleaned = {}
+    for tok, meta in tokens.items():
+        if isinstance(meta, dict):
+            if float(meta.get("expires_at") or 0) > now and meta.get("uid"):
+                cleaned[tok] = meta
+        elif isinstance(meta, str) and meta:
+            cleaned[tok] = {"uid": meta, "expires_at": now + _RESET_MAX}
+    return cleaned
+
+
+def _read_reset_tokens() -> dict:
+    if _GCS_BUCKET:
+        raw = _gcs_read_json("reset_tokens.json", dict)
+    else:
+        p = _reset_tokens_path()
+        if not p.exists():
+            return {}
+        try:
+            with open(p, encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception as exc:
+            raise StorageError("Unable to read reset tokens.") from exc
+    return _prune_reset_tokens(raw)
+
+
+def _store_reset_token(token: str, uid: str):
+    def _mut(data):
+        tokens = _prune_reset_tokens(data)
+        tokens[token] = {"uid": uid, "expires_at": time.time() + _RESET_MAX}
+        return tokens, None
+
+    _mutate_json(_reset_tokens_path(), _mut, default_factory=dict, blob_name="reset_tokens.json")
+
+
+def _revoke_reset_token(token: str):
+    def _mut(data):
+        tokens = _prune_reset_tokens(data)
+        tokens.pop(token, None)
+        return tokens, None
+
+    _mutate_json(_reset_tokens_path(), _mut, default_factory=dict, blob_name="reset_tokens.json")
+
+
+def _revoke_reset_tokens_for_user(uid: str):
+    def _mut(data):
+        tokens = _prune_reset_tokens(data)
+        kept = {k: v for k, v in tokens.items() if v.get("uid") != uid}
+        return kept, None
+
+    _mutate_json(_reset_tokens_path(), _mut, default_factory=dict, blob_name="reset_tokens.json")
 
 
 def _get_active_ai_provider() -> str:
@@ -3117,6 +3336,32 @@ def ask_claude(system: str, user_content: str, max_tokens: int = 1500,
     return text
 
 
+def _to_gemini_schema(schema: dict, types):
+    type_map = {
+        "string": types.Type.STRING,
+        "number": types.Type.NUMBER,
+        "integer": types.Type.INTEGER,
+        "boolean": types.Type.BOOLEAN,
+        "array": types.Type.ARRAY,
+        "object": types.Type.OBJECT,
+    }
+    raw_type = str(schema.get("type", "string")).lower()
+    gtype = type_map.get(raw_type, types.Type.STRING)
+    kwargs = {"type": gtype}
+    if gtype == types.Type.OBJECT:
+        props = schema.get("properties") or {}
+        kwargs["properties"] = {
+            k: _to_gemini_schema(v, types) if isinstance(v, dict) else types.Schema(type=types.Type.STRING)
+            for k, v in props.items()
+        }
+        req = schema.get("required")
+        if isinstance(req, list):
+            kwargs["required"] = req
+    elif gtype == types.Type.ARRAY and isinstance(schema.get("items"), dict):
+        kwargs["items"] = _to_gemini_schema(schema["items"], types)
+    return types.Schema(**kwargs)
+
+
 def ask_gemini(system: str, user_content: str, max_tokens: int = 1500,
                model: Optional[str] = None, output_schema: Optional[dict] = None,
                api_key: Optional[str] = None) -> str:
@@ -3127,7 +3372,7 @@ def ask_gemini(system: str, user_content: str, max_tokens: int = 1500,
     from google.genai import types
 
     model = model or _GEMINI_DEBRIEF_MOD
-    client = genai.Client(api_key=key)
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60_000))
     config_kwargs = {}
     if system:
         config_kwargs["system_instruction"] = system
@@ -3135,14 +3380,8 @@ def ask_gemini(system: str, user_content: str, max_tokens: int = 1500,
         config_kwargs["max_output_tokens"] = max_tokens
     if output_schema:
         config_kwargs["response_mime_type"] = "application/json"
-        if isinstance(output_schema, dict) and output_schema.get("type") == "object":
-            props = output_schema.get("properties", {})
-            req = output_schema.get("required", [])
-            config_kwargs["response_schema"] = types.Schema(
-                type=types.Type.OBJECT,
-                properties={k: types.Schema(type=types.Type.STRING) for k in props},
-                required=req if isinstance(req, list) else list(props.keys()),
-            )
+        if isinstance(output_schema, dict):
+            config_kwargs["response_schema"] = _to_gemini_schema(output_schema, types)
         else:
             config_kwargs["response_schema"] = output_schema
 
@@ -3159,19 +3398,35 @@ def ask_gemini(system: str, user_content: str, max_tokens: int = 1500,
             raise AIError("AI request failed: invalid Google AI API key.")
         if "RESOURCE_EXHAUSTED" in err or "quota" in err.lower():
             raise AIError("AI request failed: Gemini quota exceeded.")
+        if "timeout" in err.lower() or "timed out" in err.lower():
+            raise AIError("AI request timed out. Try again.")
         raise AIError(f"AI request failed: {err}")
 
-    if not resp or not resp.text:
-        if resp and resp.candidates and resp.candidates[0].finish_reason:
-            fr = str(resp.candidates[0].finish_reason)
-            if "SAFETY" in fr:
-                raise AIError("The AI declined to answer this request due to safety filters.")
-            if "MAX_TOKENS" in fr:
-                if output_schema:
-                    raise AIError("AI response truncated. Try a shorter note.")
+    finish_reason = ""
+    if resp and getattr(resp, "candidates", None):
+        fr = getattr(resp.candidates[0], "finish_reason", None)
+        finish_reason = str(fr) if fr else ""
+
+    text = None
+    if resp is not None:
+        try:
+            text = resp.text
+        except ValueError:
+            text = None
+
+    if not text:
+        if "SAFETY" in finish_reason:
+            raise AIError("The AI declined to answer this request due to safety filters.")
+        if "MAX_TOKENS" in finish_reason and output_schema:
+            raise AIError("AI response truncated. Try a shorter note.")
         raise AIError("The AI returned no text. Try again.")
 
-    return resp.text
+    if "MAX_TOKENS" in finish_reason:
+        if output_schema:
+            raise AIError("AI response truncated. Try a shorter note.")
+        text += "\n\n(Response cut off — exceeded token limit.)"
+
+    return text
 
 
 def ask_ai(system: str, user_content: str, max_tokens: int = 1500,
@@ -3201,7 +3456,7 @@ def test_ai_connection(provider: str, api_key: Optional[str] = None) -> dict:
         try:
             from google import genai
             from google.genai import types
-            client = genai.Client(api_key=key)
+            client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20_000))
             resp = client.models.generate_content(
                 model=_GEMINI_PARSE_MOD,
                 contents="Hello",
@@ -3269,70 +3524,61 @@ def _local(path: Path, driver_id: str = "") -> Path:
 
 def _read(path: Path, driver_id: str = ""):
     if _GCS_BUCKET:
-        try:
-            blob = _gcs_client().bucket(_GCS_BUCKET).blob(_blob(path.name, driver_id))
-            if not blob.exists():
-                return []
-            return json.loads(blob.download_as_text())
-        except Exception:
-            return []
+        return _gcs_read_json(_blob(path.name, driver_id), list)
     p = _local(path, driver_id)
     if not p.exists():
         return []
-    with open(p) as f:
-        return json.load(f)
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        raise StorageError(f"Unable to read {p.name} from local storage.") from exc
 
 
 def _write(path: Path, data, driver_id: str = ""):
     if _GCS_BUCKET:
-        blob = _gcs_client().bucket(_GCS_BUCKET).blob(_blob(path.name, driver_id))
-        blob.upload_from_string(json.dumps(data, indent=2, default=str), content_type="application/json")
+        _gcs_write_json(_blob(path.name, driver_id), data)
         return
-    p = _local(path, driver_id)
-    with open(p, "w") as f:
-        json.dump(data, f, indent=2, default=str)
+    with _STORAGE_LOCK:
+        _atomic_write_json(_local(path, driver_id), data)
 
 
 def _read_profile(driver_id: str = ""):
     if _GCS_BUCKET:
-        try:
-            blob = _gcs_client().bucket(_GCS_BUCKET).blob(_blob(PROFILE_F.name, driver_id))
-            if not blob.exists():
-                return {}
-            return json.loads(blob.download_as_text())
-        except Exception:
-            return {}
+        data = _gcs_read_json(_blob(PROFILE_F.name, driver_id), dict)
+        return data if isinstance(data, dict) else {}
     p = _local(PROFILE_F, driver_id)
     if not p.exists():
         return {}
-    with open(p) as f:
-        return json.load(f)
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        raise StorageError("Unable to read profile from local storage.") from exc
 
 
 def _read_users() -> list:
     if _GCS_BUCKET:
-        try:
-            blob = _gcs_client().bucket(_GCS_BUCKET).blob("users.json")
-            if not blob.exists():
-                return []
-            return json.loads(blob.download_as_text())
-        except Exception:
-            return []
+        data = _gcs_read_json("users.json", list)
+        return data if isinstance(data, list) else []
     p = DATA_DIR / "users.json"
     if not p.exists():
         return []
-    with open(p) as f:
-        return json.load(f)
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception as exc:
+        raise StorageError("Unable to read users from local storage.") from exc
 
 
 def _write_users(users: list):
     if _GCS_BUCKET:
-        blob = _gcs_client().bucket(_GCS_BUCKET).blob("users.json")
-        blob.upload_from_string(json.dumps(users, indent=2, default=str), content_type="application/json")
+        _gcs_write_json("users.json", users)
         return
-    p = DATA_DIR / "users.json"
-    with open(p, "w") as f:
-        json.dump(users, f, indent=2, default=str)
+    with _STORAGE_LOCK:
+        _atomic_write_json(DATA_DIR / "users.json", users)
 
 
 def _get_auth_ctx(request: Request) -> Optional[AuthCtx]:
@@ -3409,7 +3655,41 @@ def _migrate_flat_data(driver_id: str):
 
 
 # ── Business Logic (1:1 parity with TaxiLog v1) ──────────────────
-def owed_driver_amount(t: dict, profile: dict) -> float:
+def _safe_float(v, default: float = 0.0) -> float:
+    if v in (None, ""):
+        return default
+    try:
+        num = float(v)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _money(v, field_name: str = "amount", allow_negative: bool = False) -> float:
+    if v in (None, ""):
+        return 0.0
+    try:
+        num = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"Invalid {field_name}: must be a number.")
+    if not math.isfinite(num):
+        raise HTTPException(400, f"Invalid {field_name}: must be a finite number.")
+    if not allow_negative and num < 0:
+        raise HTTPException(400, f"Invalid {field_name}: cannot be negative.")
+    return round(num, 2)
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload.")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected JSON object.")
+    return body
+
+
+def owed_driver_amount(t: dict, profile: Optional[dict]) -> float:
     mode = (profile or {}).get("pay_mode", "standard")
     mc, mcr, mv = t["meter_cash"], t["meter_credit"], t["meter_voucher"]
     tc, tcr, tv = t["tip_cash"], t["tip_credit"], t["tip_voucher"]
@@ -3417,14 +3697,24 @@ def owed_driver_amount(t: dict, profile: dict) -> float:
     if mode == "gate":
         if t.get("count", 0) == 0:
             return 0.0
-        gate_fee = float((profile or {}).get("gate_fee") or 0)
+        gate_fee = _safe_float((profile or {}).get("gate_fee"), 0.0)
         return round((mcr + mv) / 2 + tcr + tv - gate_fee, 2)
     elif mode == "commission":
-        pct = float((profile or {}).get("company_pct") or 50) / 100
+        pct = _safe_float((profile or {}).get("company_pct"), 50.0) / 100
         return round((mc + mcr + mv) * (1 - pct) + (tc + tcr + tv), 2)
     elif mode == "owner":
         return round(gt, 2)
     return round(((mcr + mv) - mc) / 2 + tcr + tv, 2)
+
+
+def driver_earnings_amount(t: dict, profile: Optional[dict], expense_total: float = 0.0) -> float:
+    """Compute net take-home driver earnings without double-counting cash in commission/owner modes."""
+    mode = (profile or {}).get("pay_mode", "standard")
+    exp = _safe_float(expense_total, 0.0)
+    owed = _safe_float(t.get("owed_driver"), 0.0)
+    if mode in ("commission", "owner"):
+        return round(owed - exp, 2)
+    return round(owed + _safe_float(t.get("meter_cash"), 0.0) + _safe_float(t.get("tip_cash"), 0.0) - exp, 2)
 
 
 def day_totals(recs, profile=None):
@@ -3434,9 +3724,9 @@ def day_totals(recs, profile=None):
         pm   = (r.get("payment_method") or "").lower()
         tpm  = (r.get("tip_payment_method") or "").lower()
         tpm2 = (r.get("tip2_payment_method") or "").lower()
-        m    = float(r.get("meter_total") or 0)
-        tip  = float(r.get("tip") or 0)
-        tip2 = float(r.get("tip2") or 0)
+        m    = _safe_float(r.get("meter_total"), 0.0)
+        tip  = _safe_float(r.get("tip"), 0.0)
+        tip2 = _safe_float(r.get("tip2"), 0.0)
         if   pm == "cash":    t["meter_cash"] += m
         elif pm == "credit":  t["meter_credit"] += m
         elif pm == "voucher": t["meter_voucher"] += m
@@ -3446,37 +3736,78 @@ def day_totals(recs, profile=None):
         if   tpm2 == "cash":    t["tip_cash"] += tip2
         elif tpm2 == "credit":  t["tip_credit"] += tip2
         elif tpm2 == "voucher": t["tip_voucher"] += tip2
-        t["grand_total"] += float(r.get("calculated_total") or 0)
+        t["grand_total"] += _safe_float(r.get("calculated_total"), 0.0)
         t["count"] += 1
     result = {k: (round(v, 2) if k != "count" else v) for k, v in t.items()}
     result["owed_driver"] = owed_driver_amount(result, profile)
     return result
 
 
+def period_totals(pickups: list, profile: Optional[dict], expenses: Optional[list] = None) -> dict:
+    """Compute aggregated totals across one or more days (properly applying daily gate fees per worked day)."""
+    prof = profile or {}
+    t = day_totals(pickups, prof)
+    if prof.get("pay_mode", "standard") == "gate" and pickups:
+        pmap = {}
+        for p in pickups:
+            pmap.setdefault(p.get("pickup_date", ""), []).append(p)
+        t["owed_driver"] = round(sum(day_totals(dp, prof)["owed_driver"] for dp in pmap.values()), 2)
+    exp_tot = round(sum(_safe_float(e.get("amount"), 0.0) for e in (expenses or []) if isinstance(e, dict)), 2)
+    t["expense_total"] = exp_tot
+    t["net_earnings"] = round(t["owed_driver"] - exp_tot, 2)
+    t["driver_earnings"] = driver_earnings_amount(t, prof, exp_tot)
+    t["pay_mode"] = prof.get("pay_mode", "standard")
+    return t
+
+
+def _shift_hours(shift: dict) -> float:
+    st = str(shift.get("start_time") or "").strip()
+    et = str(shift.get("end_time") or "").strip()
+    if not st or not et or ":" not in st or ":" not in et:
+        return 0.0
+    try:
+        sh, sm = (int(x) for x in st.split(":")[:2])
+        eh, em = (int(x) for x in et.split(":")[:2])
+    except ValueError:
+        return 0.0
+    diff = (eh * 60 + em) - (sh * 60 + sm)
+    if diff < 0:
+        diff += 1440
+    return round(diff / 60.0, 2)
+
+
+def _summarize_shifts(shifts: list) -> dict:
+    valid = [s for s in (shifts or []) if isinstance(s, dict)]
+    total_miles = round(sum(_safe_float(s.get("miles"), 0.0) for s in valid), 1)
+    total_hours = round(sum(_shift_hours(s) for s in valid), 2)
+    return {"shift_count": len(valid), "total_miles": total_miles, "total_hours": total_hours}
+
+
 def calc_total(meter: float, tip: float, tip2: float = 0.0) -> float:
     return round((meter or 0) + (tip or 0) + (tip2 or 0), 2)
-
-
-def _money(v) -> float:
-    return float(v or 0)
 
 
 def upsert_customer(name, address, city, phone, driver_id: str = ""):
     if not name:
         return
-    customers = _read(CUSTOMERS_F, driver_id)
-    match = next((c for c in customers if phone and c.get("phone") == phone), None)
-    if not match:
-        match = next((c for c in customers if c.get("name", "").lower() == name.lower()), None)
-    if match:
-        if name:    match["name"] = name
-        if address: match["street_address"] = address
-        if city:    match["city"] = city
-        if phone:   match["phone"] = phone
-    else:
-        customers.append({"id": str(uuid.uuid4()), "name": name,
-                          "street_address": address or "", "city": city or "", "phone": phone or ""})
-    _write(CUSTOMERS_F, customers, driver_id)
+
+    def _mut(customers):
+        if not isinstance(customers, list):
+            customers = []
+        match = next((c for c in customers if phone and c.get("phone") == phone), None)
+        if not match:
+            match = next((c for c in customers if c.get("name", "").lower() == name.lower()), None)
+        if match:
+            if name:    match["name"] = name
+            if address: match["street_address"] = address
+            if city:    match["city"] = city
+            if phone:   match["phone"] = phone
+        else:
+            customers.append({"id": str(uuid.uuid4()), "name": name,
+                              "street_address": address or "", "city": city or "", "phone": phone or ""})
+        return customers, None
+
+    _mutate_json(CUSTOMERS_F, _mut, driver_id=driver_id, default_factory=list)
 
 
 def _pdf_doc(buf, margin: float):
@@ -3501,6 +3832,11 @@ def _pdf_response(buf, filename: str):
 app = FastAPI(title="TaxiLog v2")
 app.mount("/static", StaticFiles(directory=str((BASE_DIR / "static").resolve())), name="static")
 templates = Jinja2Templates(directory=str((BASE_DIR / "templates").resolve()))
+
+
+@app.exception_handler(StorageError)
+async def _storage_error_handler(request: Request, exc: StorageError):
+    return JSONResponse(status_code=503, content={"detail": str(exc) or "Storage temporarily unavailable."})
 
 
 def _tmpl(name, request, ctx):
@@ -3568,6 +3904,7 @@ async def login_page(request: Request):
 
 @app.post("/login", response_class=HTMLResponse)
 async def login_submit(request: Request, username: str = Form(...), password: str = Form(...)):
+    username = username.strip()
     users = _read_users()
     user = next((u for u in users if u["username"].lower() == username.lower()), None)
     if not user or not _check_pw(password, user["password_hash"]):
@@ -3591,18 +3928,30 @@ async def register_page(request: Request):
 @app.post("/register", response_class=HTMLResponse)
 async def register_submit(request: Request, username: str = Form(...),
                           password: str = Form(...), confirm: str = Form(...)):
+    username = username.strip()
     users = _read_users()
+    if not username:
+        return _tmpl("register.html", request, {"error": "Username is required.", "is_first": len(users) == 0})
     if password != confirm:
         return _tmpl("register.html", request, {"error": "Passwords do not match.", "is_first": len(users) == 0})
     if len(password) < 6:
         return _tmpl("register.html", request, {"error": "Password must be at least 6 characters.", "is_first": len(users) == 0})
-    if any(u["username"].lower() == username.lower() for u in users):
-        return _tmpl("register.html", request, {"error": "Username already taken.", "is_first": len(users) == 0})
-    is_first = len(users) == 0
-    new_user = {"id": str(uuid.uuid4()), "username": username, "password_hash": _hash_pw(password),
-                "role": "driver", "active": True, "created_at": datetime.utcnow().isoformat()}
-    users.append(new_user)
-    _write_users(users)
+    pw_hash = _hash_pw(password)
+
+    def _mut(cur_users):
+        if not isinstance(cur_users, list):
+            cur_users = []
+        if any(u["username"].lower() == username.lower() for u in cur_users):
+            return cur_users, (None, len(cur_users) == 0)
+        is_first_local = len(cur_users) == 0
+        rec = {"id": str(uuid.uuid4()), "username": username, "password_hash": pw_hash,
+               "role": "driver", "active": True, "created_at": _utc_now()}
+        cur_users.append(rec)
+        return cur_users, (rec, is_first_local)
+
+    new_user, is_first = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
+    if new_user is None:
+        return _tmpl("register.html", request, {"error": "Username already taken.", "is_first": is_first})
     if is_first:
         _migrate_flat_data(new_user["id"])
     resp = RedirectResponse("/setup", status_code=303)
@@ -3622,15 +3971,21 @@ async def change_password(request: Request):
     ctx = _get_auth_ctx(request)
     if not ctx:
         raise HTTPException(401, "Not authenticated")
-    body = await request.json()
-    if len(body.get("new_password", "")) < 6:
+    body = await _json_body(request)
+    new_pw = str(body.get("new_password") or "")
+    cur_pw = str(body.get("current_password") or "")
+    if len(new_pw) < 6:
         raise HTTPException(400, "New password must be at least 6 characters.")
-    users = _read_users()
-    user = next((u for u in users if u["id"] == ctx.user_id), None)
-    if not user or not _check_pw(body.get("current_password", ""), user["password_hash"]):
-        raise HTTPException(400, "Current password is incorrect.")
-    user["password_hash"] = _hash_pw(body["new_password"])
-    _write_users(users)
+    new_hash = _hash_pw(new_pw)
+
+    def _mut(users):
+        user = next((u for u in users if u["id"] == ctx.user_id), None)
+        if not user or not _check_pw(cur_pw, user["password_hash"]):
+            raise HTTPException(400, "Current password is incorrect.")
+        user["password_hash"] = new_hash
+        return users, True
+
+    _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
     return {"ok": True}
 
 
@@ -3643,11 +3998,12 @@ async def admin_reset_get(request: Request):
 @app.post("/admin/reset", response_class=HTMLResponse)
 async def admin_reset_post(request: Request, username: str = Form(...)):
     _require_admin(request)
+    username = username.strip()
     user = next((u for u in _read_users() if u["username"].lower() == username.lower()), None)
     if not user:
         return _tmpl("admin_reset.html", request, {"error": f"Username '{username}' not found.", "reset_url": None})
     token = _signer.dumps(user["id"], salt="password-reset")
-    _reset_tokens[token] = user["id"]
+    _store_reset_token(token, user["id"])
     reset_url = str(request.base_url).rstrip("/") + f"/reset-password?token={token}"
     return _tmpl("admin_reset.html", request, {"error": None, "reset_url": reset_url})
 
@@ -3655,12 +4011,13 @@ async def admin_reset_post(request: Request, username: str = Form(...)):
 @app.get("/reset-password", response_class=HTMLResponse)
 async def reset_password_get(request: Request):
     token = request.query_params.get("token", "")
-    if not token or token not in _reset_tokens:
+    tokens = _read_reset_tokens()
+    if not token or token not in tokens:
         return _tmpl("reset_password.html", request, {"error": "Invalid or used reset link.", "token": "", "form_error": None})
     try:
         _signer.loads(token, salt="password-reset", max_age=_RESET_MAX)
     except (SignatureExpired, BadSignature):
-        _reset_tokens.pop(token, None)
+        _revoke_reset_token(token)
         return _tmpl("reset_password.html", request, {"error": "This reset link has expired.", "token": "", "form_error": None})
     return _tmpl("reset_password.html", request, {"error": None, "token": token, "form_error": None})
 
@@ -3668,23 +4025,29 @@ async def reset_password_get(request: Request):
 @app.post("/reset-password", response_class=HTMLResponse)
 async def reset_password_post(request: Request, token: str = Form(...),
                               new_password: str = Form(...), new_password2: str = Form(...)):
-    if token not in _reset_tokens:
+    tokens = _read_reset_tokens()
+    if token not in tokens:
         return _tmpl("reset_password.html", request, {"error": "Invalid or used link.", "token": "", "form_error": None})
     try:
         uid = _signer.loads(token, salt="password-reset", max_age=_RESET_MAX)
     except (SignatureExpired, BadSignature):
-        _reset_tokens.pop(token, None)
+        _revoke_reset_token(token)
         return _tmpl("reset_password.html", request, {"error": "Link expired.", "token": "", "form_error": None})
     if len(new_password) < 6 or new_password != new_password2:
         return _tmpl("reset_password.html", request, {"error": None, "token": token, "form_error": "Passwords must match (min 6 chars)."})
-    users = _read_users()
-    user = next((u for u in users if u["id"] == uid), None)
-    if not user:
+    new_hash = _hash_pw(new_password)
+
+    def _mut(users):
+        user = next((u for u in users if u["id"] == uid), None)
+        if not user:
+            return users, False
+        user["password_hash"] = new_hash
+        return users, True
+
+    updated = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
+    if not updated:
         return _tmpl("reset_password.html", request, {"error": "Account not found.", "token": "", "form_error": None})
-    user["password_hash"] = _hash_pw(new_password)
-    _write_users(users)
-    for t in [k for k, v in _reset_tokens.items() if v == uid]:
-        del _reset_tokens[t]
+    _revoke_reset_tokens_for_user(uid)
     return RedirectResponse("/login?reset=1", status_code=303)
 
 
@@ -3701,17 +4064,26 @@ async def admin_register_submit(request: Request, username: str = Form(...), pas
                                 confirm: str = Form(...), admin_secret: str = Form(...)):
     if not _ADMIN_SECRET:
         raise HTTPException(404, "Not found")
+    username = username.strip()
     if admin_secret != _ADMIN_SECRET:
         return _tmpl("admin_register.html", request, {"error": "Invalid admin secret."})
+    if not username:
+        return _tmpl("admin_register.html", request, {"error": "Username is required."})
     if password != confirm or len(password) < 6:
         return _tmpl("admin_register.html", request, {"error": "Passwords must match (min 6 chars)."})
-    users = _read_users()
-    if any(u["username"].lower() == username.lower() for u in users):
+    pw_hash = _hash_pw(password)
+
+    def _mut(users):
+        if any(u["username"].lower() == username.lower() for u in users):
+            return users, None
+        rec = {"id": str(uuid.uuid4()), "username": username, "password_hash": pw_hash,
+               "role": "admin", "active": True, "created_at": _utc_now()}
+        users.append(rec)
+        return users, rec
+
+    new_user = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
+    if not new_user:
         return _tmpl("admin_register.html", request, {"error": "Username already taken."})
-    new_user = {"id": str(uuid.uuid4()), "username": username, "password_hash": _hash_pw(password),
-                "role": "admin", "active": True, "created_at": datetime.utcnow().isoformat()}
-    users.append(new_user)
-    _write_users(users)
     resp = RedirectResponse("/admin", status_code=303)
     _set_cookie(resp, new_user["id"], "admin")
     return resp
@@ -3722,8 +4094,10 @@ async def admin_dashboard(request: Request):
     ctx = _require_admin(request)
     users = _read_users()
     active_drivers, inactive_drivers, admins = [], [], []
+    profiles_by_id = {}
     for u in users:
         profile = _read_profile(u["id"])
+        profiles_by_id[u["id"]] = profile
         entry = {**u, "profile_name": profile.get("driver_name", "") if profile else ""}
         if u.get("role") == "admin":
             admins.append(entry)
@@ -3736,24 +4110,23 @@ async def admin_dashboard(request: Request):
     fleet_today = {"count": 0, "meter": 0.0, "tips": 0.0, "grand_total": 0.0,
                    "owed_driver": 0.0, "expense_total": 0.0, "driver_earnings": 0.0}
     for drv in active_drivers:
-        prof = _read_profile(drv["id"])
+        prof = profiles_by_id.get(drv["id"], {})
         pt = [p for p in _read(PICKUPS_F, drv["id"]) if p.get("pickup_date") == today_str]
         et = [e for e in _read(EXPENSES_F, drv["id"]) if e.get("date") == today_str]
-        t = day_totals(pt, prof)
-        exp_tot = round(sum(e["amount"] for e in et), 2)
+        t = period_totals(pt, prof, et)
         m_tot = round(t["meter_cash"] + t["meter_credit"] + t["meter_voucher"], 2)
         tip_tot = round(t["tip_cash"] + t["tip_credit"] + t["tip_voucher"], 2)
-        earn = round(t["owed_driver"] + t["meter_cash"] + t["tip_cash"] - exp_tot, 2)
         today_rows.append({"driver_name": drv["profile_name"] or drv["username"], "count": t["count"],
                            "meter_total": m_tot, "tip_total": tip_tot, "grand_total": t["grand_total"],
-                           "owed_driver": t["owed_driver"], "expense_total": exp_tot, "driver_earnings": earn})
+                           "owed_driver": t["owed_driver"], "expense_total": t["expense_total"],
+                           "driver_earnings": t["driver_earnings"]})
         fleet_today["count"] += t["count"]
         fleet_today["meter"] += m_tot
         fleet_today["tips"] += tip_tot
         fleet_today["grand_total"] += t["grand_total"]
         fleet_today["owed_driver"] += t["owed_driver"]
-        fleet_today["expense_total"] += exp_tot
-        fleet_today["driver_earnings"] += earn
+        fleet_today["expense_total"] += t["expense_total"]
+        fleet_today["driver_earnings"] += t["driver_earnings"]
     fleet_today = {k: round(v, 2) if isinstance(v, float) else v for k, v in fleet_today.items()}
     ai_settings = _read_ai_settings()
     claude_k = _get_claude_api_key()
@@ -3821,6 +4194,8 @@ async def admin_ai_test_api(request: Request):
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        body = {}
     provider = str(body.get("provider", "")).strip()
     api_key = str(body.get("api_key", "")).strip() or None
     return test_ai_connection(provider, api_key=api_key)
@@ -3833,12 +4208,18 @@ async def admin_create_admin(request: Request, username: str = Form(...),
     username = username.strip()
     if not username or len(password) < 6 or password != confirm:
         return RedirectResponse("/admin?msg=Invalid+credentials&msg_type=err", status_code=303)
-    users = _read_users()
-    if any(u["username"].lower() == username.lower() for u in users):
+    pw_hash = _hash_pw(password)
+
+    def _mut(users):
+        if any(u["username"].lower() == username.lower() for u in users):
+            return users, False
+        users.append({"id": str(uuid.uuid4()), "username": username, "password_hash": pw_hash,
+                      "role": "admin", "active": True, "created_at": _utc_now()})
+        return users, True
+
+    created = _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
+    if not created:
         return RedirectResponse("/admin?msg=Username+taken&msg_type=err", status_code=303)
-    users.append({"id": str(uuid.uuid4()), "username": username, "password_hash": _hash_pw(password),
-                  "role": "admin", "active": True, "created_at": datetime.utcnow().isoformat()})
-    _write_users(users)
     return RedirectResponse(f"/admin?msg={quote('Admin created: ' + username)}&msg_type=ok", status_code=303)
 
 
@@ -3849,7 +4230,7 @@ async def admin_driver_reset(driver_id: str, request: Request):
     if not user:
         raise HTTPException(404, "Driver not found")
     token = _signer.dumps(user["id"], salt="password-reset")
-    _reset_tokens[token] = user["id"]
+    _store_reset_token(token, user["id"])
     reset_url = str(request.base_url).rstrip("/") + f"/reset-password?token={token}"
     return RedirectResponse(f"/admin?reset_url={quote(reset_url)}&reset_for={quote(user['username'])}", status_code=303)
 
@@ -3881,24 +4262,30 @@ async def admin_deactivate(user_id: str, request: Request):
     ctx = _require_admin(request)
     if user_id == ctx.user_id:
         raise HTTPException(400, "Cannot deactivate yourself.")
-    users = _read_users()
-    user = next((u for u in users if u["id"] == user_id), None)
-    if not user:
-        raise HTTPException(404, "Not found")
-    user["active"] = False
-    _write_users(users)
+
+    def _mut(users):
+        user = next((u for u in users if u["id"] == user_id), None)
+        if not user:
+            raise HTTPException(404, "Not found")
+        user["active"] = False
+        return users, None
+
+    _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
     return RedirectResponse("/admin", status_code=303)
 
 
 @app.post("/admin/reactivate/{user_id}")
 async def admin_reactivate(user_id: str, request: Request):
     _require_admin(request)
-    users = _read_users()
-    user = next((u for u in users if u["id"] == user_id), None)
-    if not user:
-        raise HTTPException(404, "Not found")
-    user["active"] = True
-    _write_users(users)
+
+    def _mut(users):
+        user = next((u for u in users if u["id"] == user_id), None)
+        if not user:
+            raise HTTPException(404, "Not found")
+        user["active"] = True
+        return users, None
+
+    _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
     return RedirectResponse("/admin", status_code=303)
 
 
@@ -3919,7 +4306,12 @@ async def admin_delete(user_id: str, request: Request):
         d = DATA_DIR / user_id
         if d.exists():
             shutil.rmtree(d)
-    _write_users([u for u in users if u["id"] != user_id])
+
+    def _mut(cur_users):
+        return [u for u in cur_users if u["id"] != user_id], None
+
+    _mutate_json(DATA_DIR / "users.json", _mut, default_factory=list, blob_name="users.json")
+    _revoke_reset_tokens_for_user(user_id)
     return RedirectResponse("/admin", status_code=303)
 
 
@@ -3941,20 +4333,14 @@ def _fleet_report_data(from_date: str, to_date: str) -> dict:
             exps = [e for e in exps if e.get("date", "") <= to_date]
         if not pickups and not exps:
             continue
-        t = day_totals(pickups, prof)
-        if (prof or {}).get("pay_mode", "standard") == "gate" and pickups:
-            pmap = {}
-            for p in pickups:
-                pmap.setdefault(p.get("pickup_date", ""), []).append(p)
-            t["owed_driver"] = round(sum(day_totals(dp, prof)["owed_driver"] for dp in pmap.values()), 2)
-        exp_tot = round(sum(e["amount"] for e in exps), 2)
+        t = period_totals(pickups, prof, exps)
         m_tot = round(t["meter_cash"] + t["meter_credit"] + t["meter_voucher"], 2)
         tip_tot = round(t["tip_cash"] + t["tip_credit"] + t["tip_voucher"], 2)
-        earn = round(t["owed_driver"] + t["meter_cash"] + t["tip_cash"] - exp_tot, 2)
         row = {"driver_id": u["id"], "driver_name": prof.get("driver_name", "") if prof else u["username"],
                "days_worked": len(set(p.get("pickup_date", "") for p in pickups)), "count": t["count"],
                "meter_total": m_tot, "tip_total": tip_tot, "grand_total": round(t["grand_total"], 2),
-               "owed_driver": t["owed_driver"], "expense_total": exp_tot, "driver_earnings": earn}
+               "owed_driver": t["owed_driver"], "expense_total": t["expense_total"],
+               "driver_earnings": t["driver_earnings"]}
         result.append(row)
         for k in ("count", "grand_total", "owed_driver", "expense_total", "meter_total", "tip_total", "driver_earnings"):
             summary[k] += row[k]
@@ -3980,7 +4366,8 @@ async def fleet_report_pdf(request: Request, from_date: str = "", to_date: str =
     buf = io.BytesIO()
     doc = _pdf_doc(buf, 0.75)
     styles = getSampleStyleSheet()
-    story = [Paragraph(f"TaxiLog Fleet Report ({from_date or 'all'} to {to_date or 'all'})", styles["Heading1"])]
+    period_lbl = _xml_escape(f"{from_date or 'all'} to {to_date or 'all'}")
+    story = [Paragraph(f"TaxiLog Fleet Report ({period_lbl})", styles["Heading1"])]
     rows = [["Driver", "Days", "Trips", "Meter", "Tips", "Gross", "Expenses", "Owed", "Earnings"]] + [
         [d["driver_name"], str(d["days_worked"]), str(d["count"]), f"${d['meter_total']:.2f}",
          f"${d['tip_total']:.2f}", f"${d['grand_total']:.2f}", f"${d['expense_total']:.2f}",
@@ -4090,6 +4477,8 @@ async def setup_page(request: Request):
     ctx = _get_auth_ctx(request)
     if not ctx:
         return RedirectResponse("/login", status_code=303)
+    if ctx.is_impersonating:
+        return RedirectResponse("/", status_code=303)
     return _tmpl("setup.html", request, {"profile": _read_profile(ctx.effective_id), **_ctx_tmpl(ctx)})
 
 
@@ -4102,10 +4491,18 @@ async def save_profile(request: Request, driver_name: str = Form(...), vehicle: 
         return RedirectResponse("/login", status_code=303)
     if ctx.is_impersonating:
         return RedirectResponse("/", status_code=303)
+    mode = (pay_mode or "standard").strip().lower()
+    if mode not in _VALID_PAY_MODES:
+        raise HTTPException(400, f"Invalid pay_mode: '{pay_mode}'.")
+    parsed_gate = _money(gate_fee.strip(), field_name="gate_fee") if gate_fee.strip() else None
+    parsed_pct = None
+    if company_pct.strip():
+        parsed_pct = _money(company_pct.strip(), field_name="company_pct")
+        if parsed_pct > 100:
+            raise HTTPException(400, "Invalid company_pct: must be between 0 and 100.")
     _write(PROFILE_F, {
-        "driver_name": driver_name, "vehicle": vehicle, "phone": phone, "pay_mode": pay_mode,
-        "gate_fee": float(gate_fee) if gate_fee else None,
-        "company_pct": float(company_pct) if company_pct else None,
+        "driver_name": driver_name.strip(), "vehicle": vehicle.strip(), "phone": phone.strip(),
+        "pay_mode": mode, "gate_fee": parsed_gate, "company_pct": parsed_pct,
         "places": places.strip(),
     }, ctx.effective_id)
     return RedirectResponse("/", status_code=303)
@@ -4144,18 +4541,23 @@ async def get_pickups(request: Request, date: Optional[str] = None):
 @app.post("/api/pickups")
 async def create_pickup(request: Request):
     did = _auth_write(request)
-    body = await request.json()
+    body = await _json_body(request)
     rec = {"id": str(uuid.uuid4())}
     for k in _PICKUP_FIELDS:
         rec[k] = _trim(body.get(k, ""))
-    rec["meter_total"] = _money(rec["meter_total"])
-    rec["tip"] = _money(rec["tip"])
-    rec["tip2"] = _money(rec["tip2"])
+    rec["meter_total"] = _money(rec["meter_total"], field_name="meter_total")
+    rec["tip"] = _money(rec["tip"], field_name="tip")
+    rec["tip2"] = _money(rec["tip2"], field_name="tip2")
     rec["calculated_total"] = calc_total(rec["meter_total"], rec["tip"], rec["tip2"])
-    rec["created_at"] = datetime.utcnow().isoformat()
-    pickups = _read(PICKUPS_F, did)
-    pickups.append(rec)
-    _write(PICKUPS_F, pickups, did)
+    rec["created_at"] = _utc_now()
+
+    def _mut(pickups):
+        if not isinstance(pickups, list):
+            pickups = []
+        pickups.append(rec)
+        return pickups, rec
+
+    _mutate_json(PICKUPS_F, _mut, driver_id=did, default_factory=list)
     upsert_customer(rec["customer_name"], rec["street_address"], rec["city"], rec["phone_number"], did)
     return rec
 
@@ -4171,21 +4573,31 @@ async def get_pickup(pid: str, request: Request):
 @app.put("/api/pickups/{pid}")
 async def update_pickup(pid: str, request: Request):
     did = _auth_write(request)
-    body = await request.json()
-    pickups = _read(PICKUPS_F, did)
-    idx = next((i for i, p in enumerate(pickups) if p["id"] == pid), None)
-    if idx is None:
-        raise HTTPException(404, "Not found")
-    rec = pickups[idx]
-    for k in _PICKUP_FIELDS:
-        if k in body:
-            rec[k] = _trim(body[k])
-    rec["meter_total"] = _money(rec.get("meter_total"))
-    rec["tip"] = _money(rec.get("tip"))
-    rec["tip2"] = _money(rec.get("tip2"))
-    rec["calculated_total"] = calc_total(rec["meter_total"], rec["tip"], rec["tip2"])
-    pickups[idx] = rec
-    _write(PICKUPS_F, pickups, did)
+    body = await _json_body(request)
+    # Pre-validate numeric fields before acquiring write mutation
+    if "meter_total" in body:
+        _money(body["meter_total"], field_name="meter_total")
+    if "tip" in body:
+        _money(body["tip"], field_name="tip")
+    if "tip2" in body:
+        _money(body["tip2"], field_name="tip2")
+
+    def _mut(pickups):
+        idx = next((i for i, p in enumerate(pickups) if p.get("id") == pid), None)
+        if idx is None:
+            raise HTTPException(404, "Not found")
+        rec = dict(pickups[idx])
+        for k in _PICKUP_FIELDS:
+            if k in body:
+                rec[k] = _trim(body[k])
+        rec["meter_total"] = _money(rec.get("meter_total"), field_name="meter_total")
+        rec["tip"] = _money(rec.get("tip"), field_name="tip")
+        rec["tip2"] = _money(rec.get("tip2"), field_name="tip2")
+        rec["calculated_total"] = calc_total(rec["meter_total"], rec["tip"], rec["tip2"])
+        pickups[idx] = rec
+        return pickups, rec
+
+    rec = _mutate_json(PICKUPS_F, _mut, driver_id=did, default_factory=list)
     upsert_customer(rec["customer_name"], rec["street_address"], rec["city"], rec["phone_number"], did)
     return rec
 
@@ -4193,10 +4605,13 @@ async def update_pickup(pid: str, request: Request):
 @app.delete("/api/pickups/{pid}")
 async def delete_pickup(pid: str, request: Request):
     did = _auth_write(request)
-    pickups = _read(PICKUPS_F, did)
-    if not any(p["id"] == pid for p in pickups):
-        raise HTTPException(404, "Not found")
-    _write(PICKUPS_F, [p for p in pickups if p["id"] != pid], did)
+
+    def _mut(pickups):
+        if not any(p.get("id") == pid for p in pickups):
+            raise HTTPException(404, "Not found")
+        return [p for p in pickups if p.get("id") != pid], None
+
+    _mutate_json(PICKUPS_F, _mut, driver_id=did, default_factory=list)
     return {"ok": True}
 
 
@@ -4219,7 +4634,7 @@ _PARSE_SCHEMA = {
 @app.post("/api/parse-pickup")
 async def parse_pickup(request: Request):
     did = _auth_write(request)
-    body = await request.json()
+    body = await _json_body(request)
     text = str(body.get("text") or "").strip()
     if not text:
         return {"error": "Type or dictate the call first."}
@@ -4259,23 +4674,32 @@ async def get_expenses(request: Request, date: Optional[str] = None):
 @app.post("/api/expenses")
 async def create_expense(request: Request):
     did = _auth_write(request)
-    body = await request.json()
-    rec = {"id": str(uuid.uuid4()), "date": body.get("date", ""), "category": body.get("category", ""),
-           "amount": _money(body.get("amount")), "notes": body.get("notes", ""),
-           "created_at": datetime.utcnow().isoformat()}
-    exps = _read(EXPENSES_F, did)
-    exps.append(rec)
-    _write(EXPENSES_F, exps, did)
-    return rec
+    body = await _json_body(request)
+    rec = {"id": str(uuid.uuid4()), "date": _trim(body.get("date", "")),
+           "category": _trim(body.get("category", "")),
+           "amount": _money(body.get("amount"), field_name="amount"),
+           "notes": _trim(body.get("notes", "")),
+           "created_at": _utc_now()}
+
+    def _mut(exps):
+        if not isinstance(exps, list):
+            exps = []
+        exps.append(rec)
+        return exps, rec
+
+    return _mutate_json(EXPENSES_F, _mut, driver_id=did, default_factory=list)
 
 
 @app.delete("/api/expenses/{eid}")
 async def delete_expense(eid: str, request: Request):
     did = _auth_write(request)
-    exps = _read(EXPENSES_F, did)
-    if not any(e["id"] == eid for e in exps):
-        raise HTTPException(404, "Not found")
-    _write(EXPENSES_F, [e for e in exps if e["id"] != eid], did)
+
+    def _mut(exps):
+        if not any(e.get("id") == eid for e in exps):
+            raise HTTPException(404, "Not found")
+        return [e for e in exps if e.get("id") != eid], None
+
+    _mutate_json(EXPENSES_F, _mut, driver_id=did, default_factory=list)
     return {"ok": True}
 
 
@@ -4290,23 +4714,31 @@ async def get_shifts(request: Request, date: Optional[str] = None):
 @app.post("/api/shifts")
 async def save_shift(request: Request):
     did = _auth_write(request)
-    body = await request.json()
-    shifts = _read(SHIFTS_F, did)
-    d = body.get("date", "")
-    os_val, oe_val = _money(body.get("odometer_start")), _money(body.get("odometer_end"))
+    body = await _json_body(request)
+    d = _trim(body.get("date", ""))
+    os_val = _money(body.get("odometer_start"), field_name="odometer_start")
+    oe_val = _money(body.get("odometer_end"), field_name="odometer_end")
     miles = round(max(oe_val - os_val, 0), 1)
-    existing = next((s for s in shifts if s.get("date") == d), None)
-    if existing:
-        existing.update({"start_time": body.get("start_time", ""), "end_time": body.get("end_time", ""),
-                         "odometer_start": os_val, "odometer_end": oe_val, "miles": miles, "notes": body.get("notes", "")})
-        _write(SHIFTS_F, shifts, did)
-        return existing
-    rec = {"id": str(uuid.uuid4()), "date": d, "start_time": body.get("start_time", ""),
-           "end_time": body.get("end_time", ""), "odometer_start": os_val, "odometer_end": oe_val,
-           "miles": miles, "notes": body.get("notes", ""), "created_at": datetime.utcnow().isoformat()}
-    shifts.append(rec)
-    _write(SHIFTS_F, shifts, did)
-    return rec
+    start_t = _trim(body.get("start_time", ""))
+    end_t = _trim(body.get("end_time", ""))
+    notes = _trim(body.get("notes", ""))
+
+    def _mut(shifts):
+        if not isinstance(shifts, list):
+            shifts = []
+        existing = next((s for s in shifts if s.get("date") == d), None)
+        if existing:
+            existing.update({"start_time": start_t, "end_time": end_t,
+                             "odometer_start": os_val, "odometer_end": oe_val,
+                             "miles": miles, "notes": notes})
+            return shifts, existing
+        rec = {"id": str(uuid.uuid4()), "date": d, "start_time": start_t,
+               "end_time": end_t, "odometer_start": os_val, "odometer_end": oe_val,
+               "miles": miles, "notes": notes, "created_at": _utc_now()}
+        shifts.append(rec)
+        return shifts, rec
+
+    return _mutate_json(SHIFTS_F, _mut, driver_id=did, default_factory=list)
 
 
 # ── Daily Totals, Reports, Exports, AI ───────────────────────────
@@ -4319,13 +4751,7 @@ async def daily_totals_api(request: Request, date: Optional[str] = None):
     if date:
         pickups = [p for p in pickups if p.get("pickup_date") == date]
         exps = [e for e in exps if e.get("date") == date]
-    t = day_totals(pickups, profile)
-    exp_tot = round(sum(e["amount"] for e in exps), 2)
-    t["expense_total"] = exp_tot
-    t["net_earnings"] = round(t["owed_driver"] - exp_tot, 2)
-    t["driver_earnings"] = round(t["owed_driver"] + t["meter_cash"] + t["tip_cash"] - exp_tot, 2)
-    t["pay_mode"] = profile.get("pay_mode", "standard")
-    return t
+    return period_totals(pickups, profile, exps)
 
 
 @app.get("/api/report")
@@ -4334,7 +4760,7 @@ async def report_api(request: Request, from_date: str = "", to_date: str = ""):
     profile = _read_profile(did)
     pickups = _read(PICKUPS_F, did)
     exps = _read(EXPENSES_F, did)
-    shifts = {s["date"]: s for s in _read(SHIFTS_F, did)}
+    shifts = {s["date"]: s for s in _read(SHIFTS_F, did) if isinstance(s, dict) and s.get("date")}
     if from_date:
         pickups = [p for p in pickups if p.get("pickup_date", "") >= from_date]
         exps = [e for e in exps if e.get("date", "") >= from_date]
@@ -4350,20 +4776,9 @@ async def report_api(request: Request, from_date: str = "", to_date: str = ""):
     for d in sorted(set(pmap) | set(emap)):
         dp = sorted(pmap.get(d, []), key=lambda x: x.get("pickup_time", ""))
         de = emap.get(d, [])
-        t = day_totals(dp, profile)
-        et = round(sum(e["amount"] for e in de), 2)
-        t["expense_total"] = et
-        t["net_earnings"] = round(t["owed_driver"] - et, 2)
-        t["driver_earnings"] = round(t["owed_driver"] + t["meter_cash"] + t["tip_cash"] - et, 2)
+        t = period_totals(dp, profile, de)
         days.append({"date": d, "pickups": dp, "expenses": de, "shift": shifts.get(d), "totals": t})
-    summary = day_totals(pickups, profile)
-    if profile.get("pay_mode", "standard") == "gate":
-        summary["owed_driver"] = round(sum(d["totals"]["owed_driver"] for d in days), 2)
-    tot_exp = round(sum(e["amount"] for e in exps), 2)
-    summary["expense_total"] = tot_exp
-    summary["net_earnings"] = round(summary["owed_driver"] - tot_exp, 2)
-    summary["driver_earnings"] = round(summary["owed_driver"] + summary["meter_cash"] + summary["tip_cash"] - tot_exp, 2)
-    summary["pay_mode"] = profile.get("pay_mode", "standard")
+    summary = period_totals(pickups, profile, exps)
     return {"days": days, "summary": summary}
 
 
@@ -4400,18 +4815,22 @@ async def report_pdf(request: Request, from_date: str = "", to_date: str = ""):
     buf = io.BytesIO()
     doc = _pdf_doc(buf, 0.75)
     styles = getSampleStyleSheet()
+    driver_lbl = _xml_escape(str(profile.get("driver_name") or "Driver"))
+    period_lbl = _xml_escape(f"{from_date or 'all'} to {to_date or 'all'}")
     story = [
-        Paragraph(f"TaxiLog Earnings Report — {profile.get('driver_name', 'Driver')}", styles["Heading1"]),
-        Paragraph(f"Period: {from_date or 'all'} to {to_date or 'all'}", styles["BodyText"]),
+        Paragraph(f"TaxiLog Earnings Report — {driver_lbl}", styles["Heading1"]),
+        Paragraph(f"Period: {period_lbl}", styles["BodyText"]),
         Spacer(1, 10),
     ]
     for day in data["days"]:
         t = day["totals"]
-        story.append(Paragraph(f"{day['date']} — {t['count']} rides | Gross ${t['grand_total']:.2f} | Owed ${t['owed_driver']:.2f} | Earnings ${t['driver_earnings']:.2f}", styles["Heading3"]))
+        day_lbl = _xml_escape(str(day["date"]))
+        story.append(Paragraph(f"{day_lbl} — {t['count']} rides | Gross ${t['grand_total']:.2f} | Owed ${t['owed_driver']:.2f} | Earnings ${t['driver_earnings']:.2f}", styles["Heading3"]))
         rows = [["Time", "From", "To", "Pay", "Meter", "Tip", "Total"]] + [
             [p.get("pickup_time", ""), p.get("street_address", "")[:22], p.get("destination_address", "")[:22],
-             p.get("payment_method", "—"), f"${p.get('meter_total', 0):.2f}",
-             f"${(float(p.get('tip') or 0) + float(p.get('tip2') or 0)):.2f}", f"${p.get('calculated_total', 0):.2f}"]
+             p.get("payment_method", "—"), f"${_safe_float(p.get('meter_total')):.2f}",
+             f"${(_safe_float(p.get('tip')) + _safe_float(p.get('tip2'))):.2f}",
+             f"${_safe_float(p.get('calculated_total')):.2f}"]
             for p in day["pickups"]
         ]
         tbl = Table(rows, colWidths=[0.65*inch, 1.5*inch, 1.5*inch, 0.7*inch, 0.75*inch, 0.65*inch, 0.75*inch])
@@ -4428,31 +4847,59 @@ async def ask_api(request: Request):
     did = _auth(request)
     if not _is_ai_enabled():
         raise HTTPException(503, "AI analysis not configured or disabled.")
-    body = await request.json()
+    body = await _json_body(request)
     q = str(body.get("question", "")).strip()
     if not q:
         raise HTTPException(400, "No question provided.")
     from_d, to_d = str(body.get("from_date", "")), str(body.get("to_date", ""))
     profile = _read_profile(did) or {}
-    pickups = [p for p in _read(PICKUPS_F, did)
-               if (not from_d or p.get("pickup_date", "") >= from_d) and (not to_d or p.get("pickup_date", "") <= to_d)]
-    totals = day_totals(pickups, profile)
+    pickups = sorted(
+        [p for p in _read(PICKUPS_F, did)
+         if (not from_d or p.get("pickup_date", "") >= from_d) and (not to_d or p.get("pickup_date", "") <= to_d)],
+        key=lambda p: (p.get("pickup_date", ""), p.get("pickup_time", "")),
+    )
+    exps = sorted(
+        [e for e in _read(EXPENSES_F, did)
+         if isinstance(e, dict) and (not from_d or e.get("date", "") >= from_d) and (not to_d or e.get("date", "") <= to_d)],
+        key=lambda e: e.get("date", ""),
+    )
+    shifts = sorted(
+        [s for s in _read(SHIFTS_F, did)
+         if isinstance(s, dict) and (not from_d or s.get("date", "") >= from_d) and (not to_d or s.get("date", "") <= to_d)],
+        key=lambda s: s.get("date", ""),
+    )
+    totals = period_totals(pickups, profile, exps)
+    shift_summary = _summarize_shifts(shifts)
+    trunc_note = f" (showing latest 200 of {len(pickups)})" if len(pickups) > 200 else ""
     system = (f"You are a data analyst for a taxi driver. Pre-verified totals: {json.dumps(totals)}. "
-              f"Pickups ({len(pickups)}): {json.dumps(pickups[-200:])}. Be concise and exact.")
+              f"Shift summary: {json.dumps(shift_summary)}. "
+              f"Pickups ({len(pickups)}{trunc_note}): {json.dumps(pickups[-200:])}. "
+              f"Expenses ({len(exps)}): {json.dumps(exps[-100:])}. "
+              f"Shifts ({len(shifts)}): {json.dumps(shifts[-100:])}. Be concise and exact.")
     try:
         return {"answer": ask_ai(system, q, max_tokens=4096, task="ask")}
     except AIError as e:
         return {"error": str(e)}
 
 
+def _parse_local_date(local_date: str) -> date:
+    if local_date:
+        try:
+            return date.fromisoformat(local_date.strip())
+        except ValueError:
+            pass
+    return date.today()
+
+
 @app.get("/api/debrief")
-async def debrief_api(request: Request, period: str = "day", start: str = "", end: str = "", force: int = 0):
+async def debrief_api(request: Request, period: str = "day", start: str = "", end: str = "",
+                      force: int = 0, local_date: str = ""):
     ctx = _get_auth_ctx(request)
     if not ctx:
         raise HTTPException(401, "Not authenticated")
     if not _is_ai_enabled():
         raise HTTPException(503, "AI analysis not configured or disabled.")
-    today = date.today()
+    today = _parse_local_date(local_date)
     if period == "day":
         s, e = today.isoformat(), today.isoformat()
     elif period == "week":
@@ -4465,27 +4912,47 @@ async def debrief_api(request: Request, period: str = "day", start: str = "", en
     pickups = [p for p in _read(PICKUPS_F, did) if s <= p.get("pickup_date", "") <= e]
     if not pickups:
         return {"empty": True, "start": s, "end": e, "message": f"No pickups between {s} and {e}."}
+    exps = [x for x in _read(EXPENSES_F, did) if isinstance(x, dict) and s <= x.get("date", "") <= e]
+    shifts = [x for x in _read(SHIFTS_F, did) if isinstance(x, dict) and s <= x.get("date", "") <= e]
+    profile = _read_profile(did) or {}
+    active_model = _get_active_model_name("debrief")
+    pay_sig = {
+        "pay_mode": profile.get("pay_mode", "standard"),
+        "gate_fee": profile.get("gate_fee"),
+        "company_pct": profile.get("company_pct"),
+    }
     cache_key = f"{period}:{s}:{e}"
-    phash = hashlib.sha256(json.dumps(pickups, sort_keys=True, default=str).encode()).hexdigest()
+    phash = hashlib.sha256(json.dumps({
+        "pickups": pickups, "expenses": exps, "shifts": shifts,
+        "pay": pay_sig, "model": active_model,
+    }, sort_keys=True, default=str).encode()).hexdigest()
     debriefs = _read(DEBRIEFS_F, did)
     if not isinstance(debriefs, dict):
         debriefs = {}
-    active_model = _get_active_model_name("debrief")
     if not force and cache_key in debriefs and debriefs[cache_key].get("pickups_hash") == phash:
         ent = debriefs[cache_key]
         return {"debrief": ent["text"], "model": ent.get("model", active_model),
                 "generated_at": ent["generated_at"], "cached": True, "start": s, "end": e}
     if ctx.is_impersonating:
         raise HTTPException(403, "Read-only")
-    stats = day_totals(pickups, _read_profile(did))
+    stats = period_totals(pickups, profile, exps)
+    shift_summary = _summarize_shifts(shifts)
     try:
         text = ask_ai("Analyze this taxi driver's shift concisely under 350 words using the exact stats.",
-                      f"Period {s} to {e}. Totals: {json.dumps(stats)}.", max_tokens=1200, task="debrief")
+                      f"Period {s} to {e}. Totals: {json.dumps(stats)}. Shifts: {json.dumps(shift_summary)}.",
+                      max_tokens=1200, task="debrief")
     except AIError as err:
         return {"error": str(err), "start": s, "end": e}
-    gen_at = datetime.utcnow().isoformat()
-    debriefs[cache_key] = {"text": text, "model": active_model, "generated_at": gen_at, "pickups_hash": phash}
-    _write(DEBRIEFS_F, debriefs, did)
+    gen_at = _utc_now()
+    entry = {"text": text, "model": active_model, "generated_at": gen_at, "pickups_hash": phash}
+
+    def _mut(cur):
+        if not isinstance(cur, dict):
+            cur = {}
+        cur[cache_key] = entry
+        return cur, None
+
+    _mutate_json(DEBRIEFS_F, _mut, driver_id=did, default_factory=dict)
     return {"debrief": text, "model": active_model, "generated_at": gen_at, "cached": False, "start": s, "end": e}
 
 

@@ -520,3 +520,387 @@ def test_wakeup_script_loaded_on_auth_and_app_pages(client):
     assert app_resp.status_code == 200
     assert "/static/js/wakeup.js" in app_resp.text
 
+
+# ════════════════════════════════════════════════════════════════
+# 6. Storage Safety & Atomic Writes (Item #1)
+# ════════════════════════════════════════════════════════════════
+
+def test_gcs_not_found_returns_empty_but_transient_error_raises(monkeypatch, client):
+    from google.api_core.exceptions import NotFound
+
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    monkeypatch.setattr(main, "_GCS_BUCKET", "fake-bucket")
+
+    # 404 NotFound cleanly returns empty list
+    mock_blob_nf = MagicMock()
+    mock_blob_nf.download_as_text.side_effect = NotFound("missing")
+    mock_client = MagicMock()
+    mock_client.bucket.return_value.blob.return_value = mock_blob_nf
+    with patch("main._gcs_client", return_value=mock_client):
+        assert main._read(main.PICKUPS_F, did) == []
+
+    # Transient network/storage error must raise StorageError (HTTP 503), NOT wipe data by returning []
+    mock_blob_err = MagicMock()
+    mock_blob_err.download_as_text.side_effect = RuntimeError("GCS timeout")
+    mock_client_err = MagicMock()
+    mock_client_err.bucket.return_value.blob.return_value = mock_blob_err
+    with patch("main._gcs_client", return_value=mock_client_err):
+        with pytest.raises(main.StorageError):
+            main._read(main.PICKUPS_F, did)
+        resp = client.post("/api/pickups", json={
+            "pickup_date": "2026-12-30", "pickup_time": "10:00",
+            "street_address": "123 Main", "destination_address": "Airport",
+            "meter_total": "25.00", "payment_method": "Cash",
+        })
+        assert resp.status_code == 503
+        mock_blob_err.upload_from_string.assert_not_called()
+
+
+def test_gcs_mutate_retries_on_precondition_failed(monkeypatch):
+    from google.api_core.exceptions import PreconditionFailed
+
+    monkeypatch.setattr(main, "_GCS_BUCKET", "fake-bucket")
+    blob = MagicMock()
+    blob.generation = 7
+    blob.download_as_text.side_effect = [json.dumps([{"id": "1"}]), json.dumps([{"id": "1"}, {"id": "2"}])]
+    blob.upload_from_string.side_effect = [PreconditionFailed("gen mismatch"), None]
+
+    mock_client = MagicMock()
+    mock_client.bucket.return_value.blob.return_value = blob
+
+    with patch("main._gcs_client", return_value=mock_client):
+        res = main._mutate_json(main.PICKUPS_F, lambda cur: (cur + [{"id": "3"}], "ok"), driver_id="d1")
+        assert res == "ok"
+        assert blob.upload_from_string.call_count == 2
+        final_payload = json.loads(blob.upload_from_string.call_args_list[-1][0][0])
+        assert [x["id"] for x in final_payload] == ["1", "2", "3"]
+
+
+def test_local_atomic_write_leaves_no_temp_files():
+    main._write(main.PICKUPS_F, [{"id": "p1"}], "drv1")
+    drv_dir = main.DATA_DIR / "drv1"
+    assert (drv_dir / "pickups.json").exists()
+    assert not list(drv_dir.glob("*.tmp"))
+    assert main._read(main.PICKUPS_F, "drv1") == [{"id": "p1"}]
+
+
+# ════════════════════════════════════════════════════════════════
+# 7. Financial Calculations & Driver Earnings Across Pay Modes (Item #2)
+# ════════════════════════════════════════════════════════════════
+
+@pytest.mark.parametrize("profile,expected_owed,expected_earnings", [
+    # 1 cash ride ($100 meter + $20 cash tip) + 1 credit ride ($100 meter + $10 credit tip), $15 expenses
+    ({"pay_mode": "standard"}, 10.0, 115.0),
+    ({"pay_mode": "gate", "gate_fee": 80.0}, -20.0, 85.0),
+    ({"pay_mode": "commission", "company_pct": 40.0}, 150.0, 135.0),
+    ({"pay_mode": "owner"}, 230.0, 215.0),
+])
+def test_driver_earnings_and_owed_all_pay_modes(client, profile, expected_owed, expected_earnings):
+    did = _create_user(client, "driver1", role="driver")
+    _create_user(client, "admin1", role="admin")
+    main._write(main.PROFILE_F, {"driver_name": "Driver One", **profile}, did)
+    main._write(main.PICKUPS_F, [
+        {
+            "id": "p1", "pickup_date": "2026-12-10", "pickup_time": "09:00",
+            "street_address": "A", "destination_address": "B",
+            "meter_total": 100.0, "payment_method": "Cash",
+            "tip": 20.0, "tip_payment_method": "Cash", "tip2": 0.0,
+            "calculated_total": 120.0,
+        },
+        {
+            "id": "p2", "pickup_date": "2026-12-10", "pickup_time": "10:00",
+            "street_address": "C", "destination_address": "D",
+            "meter_total": 100.0, "payment_method": "Credit",
+            "tip": 10.0, "tip_payment_method": "Credit", "tip2": 0.0,
+            "calculated_total": 110.0,
+        },
+    ], did)
+    main._write(main.EXPENSES_F, [
+        {"id": "e1", "date": "2026-12-10", "category": "Fuel", "amount": 15.0, "notes": ""},
+    ], did)
+
+    _login(client, "driver1")
+    daily = client.get("/api/daily-totals?date=2026-12-10").json()
+    assert daily["owed_driver"] == expected_owed
+    assert daily["driver_earnings"] == expected_earnings
+
+    report = client.get("/api/report?from_date=2026-12-10&to_date=2026-12-10").json()
+    assert report["days"][0]["totals"]["owed_driver"] == expected_owed
+    assert report["days"][0]["totals"]["driver_earnings"] == expected_earnings
+    assert report["summary"]["owed_driver"] == expected_owed
+    assert report["summary"]["driver_earnings"] == expected_earnings
+
+    _login(client, "admin1")
+    fleet = client.get("/api/admin/fleet-report?from_date=2026-12-10&to_date=2026-12-10").json()
+    assert fleet["drivers"][0]["owed_driver"] == expected_owed
+    assert fleet["drivers"][0]["driver_earnings"] == expected_earnings
+    assert fleet["summary"]["driver_earnings"] == expected_earnings
+
+
+def test_multiday_gate_fee_applied_per_day_worked():
+    profile = {"pay_mode": "gate", "gate_fee": 100.0}
+    pickups = [
+        {"pickup_date": "2026-12-01", "meter_total": 100.0, "payment_method": "Credit",
+         "tip": 0.0, "tip_payment_method": "", "calculated_total": 100.0},
+        {"pickup_date": "2026-12-02", "meter_total": 100.0, "payment_method": "Credit",
+         "tip": 0.0, "tip_payment_method": "", "calculated_total": 100.0},
+    ]
+    # Day 1: 100/2 - 100 = -50; Day 2: 100/2 - 100 = -50 -> total owed = -100
+    t = main.period_totals(pickups, profile, [])
+    assert t["owed_driver"] == -100.0
+    assert t["driver_earnings"] == -100.0
+
+
+# ════════════════════════════════════════════════════════════════
+# 8. Persistent Password Reset Tokens (Item #4)
+# ════════════════════════════════════════════════════════════════
+
+def test_password_reset_token_persisted_and_single_use(client):
+    _create_user(client, "admin1", password="adminpassword", role="admin")
+    did = _create_user(client, "driver1", password="oldpassword", role="driver")
+
+    _login(client, "admin1", password="adminpassword")
+    resp = client.post(f"/admin/driver/{did}/reset", follow_redirects=False)
+    assert resp.status_code == 303
+    location = resp.headers["location"]
+    assert "reset_url=" in location
+
+    # Token is persisted to disk (survives container restarts)
+    tokens_file = main.DATA_DIR / "reset_tokens.json"
+    assert tokens_file.exists()
+    stored = json.loads(tokens_file.read_text())
+    assert len(stored) == 1
+    token = next(iter(stored.keys()))
+
+    # Excluded from fleet backup ZIP
+    bkp = client.get("/api/admin/backup/all")
+    with zf_mod.ZipFile(io.BytesIO(bkp.content)) as zf:
+        assert not any("reset_tokens" in name for name in zf.namelist())
+
+    # Open reset form and submit new password
+    client.post("/logout")
+    get_resp = client.get(f"/reset-password?token={token}")
+    assert get_resp.status_code == 200
+    assert 'name="new_password"' in get_resp.text
+
+    post_resp = client.post("/reset-password", data={
+        "token": token, "new_password": "newpassword123", "new_password2": "newpassword123",
+    }, follow_redirects=False)
+    assert post_resp.status_code == 303
+    assert post_resp.headers["location"] == "/login?reset=1"
+
+    # Token is revoked after use
+    reuse_resp = client.get(f"/reset-password?token={token}")
+    assert "Invalid or used reset link." in reuse_resp.text
+
+    # New password works for login
+    login_resp = _login(client, "driver1", password="newpassword123")
+    assert login_resp.status_code == 303
+
+
+# ════════════════════════════════════════════════════════════════
+# 9. Wakeup SW & Client Guard Fixes (Item #6)
+# ════════════════════════════════════════════════════════════════
+
+def test_sw_and_wakeup_hardening(client):
+    sw = client.get("/sw.js").text
+    assert "COLD_START_MS = 1500;" in sw
+    assert "!url.pathname.startsWith('/admin/view/')" in sw
+    assert "schedulePing" in sw
+    assert "inFlight" in sw
+
+    wk = client.get("/static/js/wakeup.js").text
+    for path in ("/api/admin/ai/test", "/api/admin/fleet-report", "/api/restore/", "/api/admin/restore/"):
+        assert path in wk
+
+
+# ════════════════════════════════════════════════════════════════
+# 10. Local Timezone Debrief & Enriched AI Context (Items #7 & #8)
+# ════════════════════════════════════════════════════════════════
+
+def test_debrief_uses_local_date_and_invalidates_cache_on_changes(client):
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    _write_ai_settings({"provider": "gemini", "gemini_api_key_encrypted": _encrypt_key("gem-key")})
+    main._write(main.PROFILE_F, {"driver_name": "Driver One", "pay_mode": "standard"}, did)
+
+    local_day = "2025-07-04"
+    main._write(main.PICKUPS_F, [{
+        "id": "p1", "pickup_date": local_day, "pickup_time": "18:30",
+        "street_address": "1st St", "destination_address": "Airport",
+        "meter_total": 80.0, "payment_method": "Cash",
+        "tip": 15.0, "tip_payment_method": "Cash", "calculated_total": 95.0,
+    }], did)
+    main._write(main.SHIFTS_F, [{
+        "id": "s1", "date": local_day, "start_time": "14:00", "end_time": "22:00",
+        "odometer_start": 1000, "odometer_end": 1150, "miles": 150.0,
+    }], did)
+
+    with patch("main.ask_ai", return_value="First debrief") as mock_ask:
+        r1 = client.get(f"/api/debrief?period=day&local_date={local_day}")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["start"] == local_day and d1["end"] == local_day
+        assert d1["cached"] is False
+        prompt_sent = mock_ask.call_args[0][1]
+        assert '"total_miles": 150.0' in prompt_sent
+        assert '"total_hours": 8.0' in prompt_sent
+        assert '"driver_earnings": 55.0' in prompt_sent
+
+        # Same state hits cache
+        r2 = client.get(f"/api/debrief?period=day&local_date={local_day}")
+        assert r2.json()["cached"] is True
+
+        # Adding an expense invalidates cache
+        main._write(main.EXPENSES_F, [{"id": "e1", "date": local_day, "category": "Fuel", "amount": 20.0}], did)
+        r3 = client.get(f"/api/debrief?period=day&local_date={local_day}")
+        assert r3.json()["cached"] is False
+        assert '"expense_total": 20.0' in mock_ask.call_args[0][1]
+
+        # Switching pay_mode invalidates cache
+        main._write(main.PROFILE_F, {"driver_name": "Driver One", "pay_mode": "owner"}, did)
+        r4 = client.get(f"/api/debrief?period=day&local_date={local_day}")
+        assert r4.json()["cached"] is False
+        assert '"driver_earnings": 75.0' in mock_ask.call_args[0][1]
+
+
+def test_ask_api_includes_expenses_shifts_and_chronological_truncation(client):
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    _write_ai_settings({"provider": "gemini", "gemini_api_key_encrypted": _encrypt_key("gem-key")})
+    main._write(main.PROFILE_F, {"driver_name": "Driver One", "pay_mode": "gate", "gate_fee": 50.0}, did)
+
+    # 205 unsorted pickups across 2 days
+    pickups = []
+    for i in range(205):
+        day = "2026-12-01" if i % 2 == 0 else "2026-12-02"
+        pickups.append({
+            "id": f"p{i}", "pickup_date": day, "pickup_time": f"{(i % 24):02d}:00",
+            "meter_total": 10.0, "payment_method": "Credit", "tip": 0.0,
+            "tip_payment_method": "", "calculated_total": 10.0,
+        })
+    main._write(main.PICKUPS_F, pickups, did)
+    main._write(main.EXPENSES_F, [{"id": "e1", "date": "2026-12-01", "category": "Fuel", "amount": 25.0}], did)
+    main._write(main.SHIFTS_F, [{"id": "s1", "date": "2026-12-01", "start_time": "08:00", "end_time": "16:00", "miles": 120.0}], did)
+
+    with patch("main.ask_ai", return_value="Summary") as mock_ask:
+        resp = client.post("/api/ask", json={"question": "How were my expenses and shifts?"})
+        assert resp.status_code == 200
+        sys_prompt = mock_ask.call_args[0][0]
+        assert "showing latest 200 of 205" in sys_prompt
+        assert '"expense_total": 25.0' in sys_prompt
+        assert '"total_miles": 120.0' in sys_prompt
+        assert '"total_hours": 8.0' in sys_prompt
+        # Multi-day gate: 205 * 10 / 2 - (2 days * 50) = 1025 - 100 = 925
+        assert '"owed_driver": 925.0' in sys_prompt
+
+
+def test_ask_gemini_timeout_schema_and_max_tokens():
+    with patch("google.genai.Client") as mock_client_cls:
+        mock_instance = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.text = "Partial answer"
+        mock_cand = MagicMock()
+        mock_cand.finish_reason = "FinishReason.MAX_TOKENS"
+        mock_resp.candidates = [mock_cand]
+        mock_instance.models.generate_content.return_value = mock_resp
+        mock_client_cls.return_value = mock_instance
+
+        # Free-form MAX_TOKENS appends cutoff notice & configures timeout
+        out = ask_gemini("Sys", "Q", api_key="k")
+        assert "Response cut off" in out
+        assert mock_client_cls.call_args[1]["http_options"].timeout == 60_000
+
+        # Structured output MAX_TOKENS raises AIError and converts non-string schema types
+        schema = {
+            "type": "object",
+            "properties": {"count": {"type": "integer"}, "ok": {"type": "boolean"}},
+            "required": ["count"],
+        }
+        with pytest.raises(AIError, match="truncated"):
+            ask_gemini("Sys", "Q", output_schema=schema, api_key="k")
+        cfg = mock_instance.models.generate_content.call_args[1]["config"]
+        assert cfg.response_schema.properties["count"].type.name == "INTEGER"
+        assert cfg.response_schema.properties["ok"].type.name == "BOOLEAN"
+
+
+# ════════════════════════════════════════════════════════════════
+# 11. Input Validation, PDF XML Escaping & Impersonation UI (Item #9)
+# ════════════════════════════════════════════════════════════════
+
+def test_input_validation_returns_400_instead_of_500(client):
+    _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+
+    # Malformed JSON
+    r = client.post("/api/pickups", content=b"{bad json", headers={"Content-Type": "application/json"})
+    assert r.status_code == 400
+
+    # Non-numeric / negative / NaN money fields
+    for bad in ("abc", "-10", "NaN", "Infinity"):
+        r = client.post("/api/pickups", json={"meter_total": bad})
+        assert r.status_code == 400
+        r2 = client.post("/api/expenses", json={"date": "2026-12-10", "category": "Fuel", "amount": bad})
+        assert r2.status_code == 400
+
+    # Invalid profile fields
+    r = client.post("/setup", data={"driver_name": "D", "pay_mode": "invalid"})
+    assert r.status_code == 400
+    r = client.post("/setup", data={"driver_name": "D", "pay_mode": "commission", "company_pct": "150"})
+    assert r.status_code == 400
+    r = client.post("/setup", data={"driver_name": "D", "pay_mode": "gate", "gate_fee": "-5"})
+    assert r.status_code == 400
+
+
+def test_pdf_reports_escape_xml_characters_in_driver_name(client):
+    did = _create_user(client, "driver1", role="driver")
+    _create_user(client, "admin1", role="admin")
+    main._write(main.PROFILE_F, {"driver_name": "Tom & Jerry <Cab #1>", "pay_mode": "standard"}, did)
+    main._write(main.PICKUPS_F, [{
+        "id": "p1", "pickup_date": "2026-12-10", "pickup_time": "10:00",
+        "street_address": "A & B St", "destination_address": "Airport <T1>",
+        "meter_total": 40.0, "payment_method": "Cash", "tip": 5.0,
+        "tip_payment_method": "Cash", "calculated_total": 45.0,
+    }], did)
+
+    _login(client, "driver1")
+    pdf1 = client.get("/api/report-pdf?from_date=2026-12-10&to_date=2026-12-10")
+    assert pdf1.status_code == 200
+    assert pdf1.content.startswith(b"%PDF")
+
+    _login(client, "admin1")
+    pdf2 = client.get("/api/admin/fleet-report-pdf?from_date=2026-12-10&to_date=2026-12-10")
+    assert pdf2.status_code == 200
+    assert pdf2.content.startswith(b"%PDF")
+
+
+def test_username_stripping_and_impersonation_readonly_ui(client):
+    # Register & login with whitespace around username
+    reg = client.post("/register", data={
+        "username": "  spaced_driver  ", "password": "password123", "confirm": "password123",
+    }, follow_redirects=False)
+    assert reg.status_code == 303
+    client.post("/logout")
+    login = client.post("/login", data={"username": "spaced_driver ", "password": "password123"}, follow_redirects=False)
+    assert login.status_code == 303
+
+    # Impersonation hides writable modal buttons and redirects /setup
+    users = main._read_users()
+    did = users[0]["id"]
+    main._write(main.PROFILE_F, {"driver_name": "Spaced Driver", "pay_mode": "standard"}, did)
+    _create_user(client, "admin1", role="admin")
+    _login(client, "admin1")
+    view_resp = client.get(f"/admin/view/{did}", follow_redirects=False)
+    assert view_resp.status_code == 303
+
+    idx = client.get("/")
+    assert idx.status_code == 200
+    assert "Add Expense" not in idx.text
+    assert "Save Shift" not in idx.text
+
+    setup_resp = client.get("/setup", follow_redirects=False)
+    assert setup_resp.status_code == 303
+    assert setup_resp.headers["location"] == "/"
+
+
