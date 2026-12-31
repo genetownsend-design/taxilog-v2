@@ -1111,4 +1111,138 @@ def test_csrf_protection_and_post_only_admin_impersonation():
     assert ok_resp.status_code == 303
 
 
+# ════════════════════════════════════════════════════════════════
+# 13. Complete CSV / PDF Export & Backup Tests
+# ════════════════════════════════════════════════════════════════
+
+def test_csv_export_includes_pickups_expenses_shifts_summary_and_escapes_formulas(client):
+    import csv as _csv
+
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    main._write(main.PROFILE_F, {"driver_name": "Alex", "pay_mode": "standard"}, did)
+
+    main._write(main.PICKUPS_F, [
+        {
+            "id": "p1", "pickup_date": "2026-12-10", "pickup_time": "09:15",
+            "street_address": "123 Main St", "city": "Austin",
+            "customer_name": "=CMD('calc')", "phone_number": "555-0100",
+            "destination_address": "Airport", "meter_total": 60.0,
+            "payment_method": "Credit", "tip": 10.0, "tip_payment_method": "Credit",
+            "tip2": 0.0, "tip2_payment_method": "", "calculated_total": 70.0,
+        },
+        {
+            "id": "p_out", "pickup_date": "2026-12-01", "pickup_time": "08:00",
+            "street_address": "Old St", "destination_address": "Old Dest",
+            "meter_total": 50.0, "payment_method": "Cash", "tip": 0.0,
+            "calculated_total": 50.0,
+        },
+    ], did)
+    main._write(main.EXPENSES_F, [
+        {"id": "e1", "date": "2026-12-10", "category": "Fuel", "amount": 25.5, "notes": "+Shell"},
+        {"id": "e2", "date": "2026-12-11", "category": "Car Wash", "amount": 15.0, "notes": "Expense-only day"},
+        {"id": "e_out", "date": "2026-12-01", "category": "Tolls", "amount": 5.0, "notes": "Outside range"},
+    ], did)
+    main._write(main.SHIFTS_F, [
+        {"id": "s1", "date": "2026-12-10", "start_time": "08:00", "end_time": "16:00",
+         "odometer_start": 10000, "odometer_end": 10140, "miles": 140.0, "notes": "@busy"},
+        {"id": "s2", "date": "2026-12-12", "start_time": "10:00", "end_time": "12:00",
+         "odometer_start": 10140, "odometer_end": 10175, "miles": 35.0, "notes": "Shift-only day"},
+    ], did)
+
+    resp = client.get("/api/report/csv?from_date=2026-12-10&to_date=2026-12-12")
+    assert resp.status_code == 200
+    assert "text/csv" in resp.headers["content-type"]
+
+    rows = list(_csv.reader(io.StringIO(resp.text)))
+    assert rows[0][0] == "Date" and rows[0][-1] == "Total"
+
+    # Pickup row present, outside-range pickup excluded, formula neutralized
+    pickup_row = rows[1]
+    assert pickup_row[0] == "2026-12-10"
+    assert pickup_row[4] == "'=CMD('calc')"
+    assert "Old St" not in resp.text
+
+    # Expenses section includes both days (including expense-only day) and escapes '+'
+    exp_idx = rows.index(["EXPENSES"])
+    assert rows[exp_idx + 1] == ["Date", "Category", "Amount", "Notes"]
+    assert rows[exp_idx + 2] == ["2026-12-10", "Fuel", "25.5", "'+Shell"]
+    assert rows[exp_idx + 3] == ["2026-12-11", "Car Wash", "15.0", "Expense-only day"]
+    assert "Outside range" not in resp.text
+
+    # Shifts section includes both shifts (including shift-only day) and computes hours
+    sh_idx = rows.index(["SHIFTS"])
+    assert rows[sh_idx + 1] == ["Date", "Start Time", "End Time", "Hours", "Odometer Start", "Odometer End", "Miles", "Notes"]
+    assert rows[sh_idx + 2] == ["2026-12-10", "08:00", "16:00", "8.0", "10000.0", "10140.0", "140.0", "'@busy"]
+    assert rows[sh_idx + 3] == ["2026-12-12", "10:00", "12:00", "2.0", "10140.0", "10175.0", "35.0", "Shift-only day"]
+
+    # Summary section has exact totals (owed = 60/2 + 10 = 40; earnings = 40 - 40.5 = -0.5)
+    sum_idx = rows.index(["SUMMARY"])
+    summary_map = {r[0]: r[1] for r in rows[sum_idx + 2:]}
+    assert summary_map["Pickups"] == "1"
+    assert summary_map["Gross Fares"] == "70.0"
+    assert summary_map["Total Expenses"] == "40.5"
+    assert summary_map["Owed Driver"] == "40.0"
+    assert summary_map["Driver Earnings"] == "-0.5"
+    assert summary_map["Shift Hours"] == "10.0"
+    assert summary_map["Shift Miles"] == "175.0"
+
+
+def test_report_api_pdfs_and_backups_completeness(client):
+    did = _create_user(client, "driver1", role="driver")
+    _create_user(client, "admin1", role="admin")
+    main._write(main.PROFILE_F, {"driver_name": "Driver One", "pay_mode": "standard"}, did)
+    main._write(main.PICKUPS_F, [{
+        "id": "p1", "pickup_date": "2026-12-10", "pickup_time": "10:00",
+        "street_address": "1st St", "destination_address": "Airport",
+        "meter_total": 80.0, "payment_method": "Credit", "tip": 10.0,
+        "tip_payment_method": "Credit", "calculated_total": 90.0,
+    }], did)
+    main._write(main.EXPENSES_F, [
+        {"id": "e1", "date": "2026-12-10", "category": "Fuel", "amount": 20.0, "notes": "Chevron"},
+        {"id": "e2", "date": "2026-12-11", "category": "Car Wash", "amount": 12.0, "notes": "No rides day"},
+    ], did)
+    main._write(main.SHIFTS_F, [
+        {"id": "s1", "date": "2026-12-10", "start_time": "08:00", "end_time": "14:00", "miles": 110.0, "notes": "Morning"},
+        {"id": "s2", "date": "2026-12-12", "start_time": "09:00", "end_time": "11:00", "miles": 30.0, "notes": "Shift only"},
+    ], did)
+    main._write(main.DEBRIEFS_F, {"day:2026-12-10:2026-12-10": {"text": "Cached"}}, did)
+
+    _login(client, "driver1")
+
+    # /api/report includes pickup day, expense-only day, and shift-only day + shift_summary
+    rpt = client.get("/api/report?from_date=2026-12-10&to_date=2026-12-12")
+    assert rpt.status_code == 200
+    data = rpt.json()
+    assert [d["date"] for d in data["days"]] == ["2026-12-10", "2026-12-11", "2026-12-12"]
+    assert data["summary"]["expense_total"] == 32.0
+    assert data["summary"]["shift_summary"]["total_hours"] == 8.0
+    assert data["summary"]["shift_summary"]["total_miles"] == 140.0
+
+    # Driver PDF builds cleanly with summary, shifts, and expense-only/shift-only days
+    pdf = client.get("/api/report-pdf?from_date=2026-12-10&to_date=2026-12-12")
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF")
+
+    # Driver ZIP backup includes all 5 core files and excludes debriefs.json
+    bkp = client.get("/api/backup/all")
+    assert bkp.status_code == 200
+    with zf_mod.ZipFile(io.BytesIO(bkp.content)) as zf:
+        names = set(zf.namelist())
+        assert names == {"pickups.json", "customers.json", "expenses.json", "shifts.json", "profile.json"}
+        assert "debriefs.json" not in names
+
+    # On-screen report & restore refresh JS present
+    app_js = client.get("/static/js/app.js").text
+    assert "report-shift-bar" in app_js
+    assert "type === 'expenses' || type === 'shifts'" in app_js
+
+    # Fleet PDF builds cleanly with Fleet Total row
+    _login(client, "admin1")
+    fpdf = client.get("/api/admin/fleet-report-pdf?from_date=2026-12-10&to_date=2026-12-12")
+    assert fpdf.status_code == 200
+    assert fpdf.content.startswith(b"%PDF")
+
+
+
 

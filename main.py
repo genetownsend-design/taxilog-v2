@@ -2416,11 +2416,24 @@ async function generateReport(){
       '<tr class="report-expense-row"><td colspan="4">' + escapeHtml(e.category + (e.notes ? ' – ' + e.notes : '')) + '</td>'
       + '<td colspan="4" class="num mono">-' + fmt(e.amount) + '</td></tr>'
     ).join('');
+    let shiftBar = '';
+    if(day.shift && (day.shift.start_time || day.shift.end_time || day.shift.miles > 0)){
+      const sh = day.shift;
+      const parts = [];
+      if(sh.start_time || sh.end_time) parts.push((sh.start_time ? to12h(sh.start_time) : '—') + (sh.end_time ? ' – ' + to12h(sh.end_time) : ''));
+      if(sh.miles > 0) parts.push(Math.round(sh.miles) + ' mi');
+      if(sh.notes) parts.push(sh.notes);
+      shiftBar = '<div class="report-shift-bar mono">Shift: ' + escapeHtml(parts.join(' · ')) + '</div>';
+    }
     const t = day.totals;
+    const tableBlock = (rows || expRows)
+      ? '<div class="table-scroll"><table class="data-table"><thead><tr><th>Time</th><th>From</th><th>To</th><th>Customer</th><th class="num">Meter</th><th>Pay</th><th class="num">Tip</th><th class="num">Total</th></tr></thead><tbody>' + rows + expRows + '</tbody></table></div>'
+      : '';
     return '<div class="report-day">'
       + '<div class="report-day-hdr"><span class="mono">' + day.date + '</span><span class="mono">' + t.count + ' rides · ' + fmt(t.grand_total) + '</span></div>'
-      + '<div class="table-scroll"><table class="data-table"><thead><tr><th>Time</th><th>From</th><th>To</th><th>Customer</th><th class="num">Meter</th><th>Pay</th><th class="num">Tip</th><th class="num">Total</th></tr></thead><tbody>' + rows + expRows + '</tbody></table></div>'
-      + '<div class="report-day-foot mono"><span>Cash ' + fmt(t.meter_cash) + '</span><span>Credit ' + fmt(t.meter_credit) + '</span><span>Voucher ' + fmt(t.meter_voucher) + '</span><strong>Owed ' + fmt(t.owed_driver) + '</strong><strong class="kpi-green">Earnings ' + fmt(t.driver_earnings) + '</strong></div>'
+      + shiftBar
+      + tableBlock
+      + '<div class="report-day-foot mono"><span>Cash ' + fmt(t.meter_cash) + '</span><span>Credit ' + fmt(t.meter_credit) + '</span><span>Voucher ' + fmt(t.meter_voucher) + '</span>' + (t.expense_total > 0 ? '<span class="kpi-red">Exp -' + fmt(t.expense_total) + '</span>' : '') + '<strong>Owed ' + fmt(t.owed_driver) + '</strong><strong class="kpi-green">Earnings ' + fmt(t.driver_earnings) + '</strong></div>'
     + '</div>';
   }).join('');
   const s = data.summary;
@@ -2468,7 +2481,7 @@ async function restoreFile(type){
   if(!inp || !inp.files.length){ showToast('Select a JSON file first'); return; }
   const form = new FormData(); form.append('file', inp.files[0]);
   const r = await fetch('/api/restore/' + type, {method:'POST', body:form});
-  if(r.ok){ showToast(type + ' restored'); if(type === 'pickups') loadDailyLog(); if(type === 'profile') window.location.reload(); }
+  if(r.ok){ showToast(type + ' restored'); if(type === 'pickups' || type === 'expenses' || type === 'shifts') loadDailyLog(); if(type === 'profile') window.location.reload(); }
   else { const err = await r.json().catch(() => ({})); showToast(err.detail || 'Restore failed'); }
 }
 function showInlineDeleteAll(){ document.getElementById('delAllConfirmBox').style.display = 'block'; }
@@ -4610,10 +4623,26 @@ async def fleet_report_pdf(request: Request, from_date: str = "", to_date: str =
          f"${d['owed_driver']:.2f}", f"${d['driver_earnings']:.2f}"]
         for d in data["drivers"]
     ]
+    style_cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1C1C1A")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+    ]
+    if data["drivers"]:
+        s = data["summary"]
+        rows.append([
+            "Fleet Total", str(s["driver_count"]), str(s["count"]), f"${s['meter_total']:.2f}",
+            f"${s['tip_total']:.2f}", f"${s['grand_total']:.2f}", f"${s['expense_total']:.2f}",
+            f"${s['owed_driver']:.2f}", f"${s['driver_earnings']:.2f}",
+        ])
+        style_cmds.extend([
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#FDF8E6")),
+            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+            ("LINEABOVE", (0, -1), (-1, -1), 1.2, colors.HexColor("#D49B00")),
+        ])
     tbl = Table(rows, colWidths=[1.3*inch, 0.5*inch, 0.55*inch, 0.8*inch, 0.75*inch, 0.8*inch, 0.8*inch, 0.8*inch, 0.8*inch])
-    tbl.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1C1C1A")),
-                             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                             ("GRID", (0, 0), (-1, -1), 0.4, colors.grey), ("FONTSIZE", (0, 0), (-1, -1), 8)]))
+    tbl.setStyle(TableStyle(style_cmds))
     story.append(tbl)
     doc.build(story)
     return _pdf_response(buf, f"fleet_report_{from_date or 'all'}_to_{to_date or 'all'}.pdf")
@@ -5011,53 +5040,128 @@ async def daily_totals_api(request: Request, date: Optional[str] = None):
     return period_totals(pickups, profile, exps)
 
 
+def _csv_safe(v):
+    if isinstance(v, (int, float)):
+        return v
+    s = "" if v is None else str(v)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 @app.get("/api/report")
 async def report_api(request: Request, from_date: str = "", to_date: str = ""):
     did = _auth(request)
     profile = _read_profile(did)
     pickups = _read(PICKUPS_F, did)
     exps = _read(EXPENSES_F, did)
-    shifts = {s["date"]: s for s in _read(SHIFTS_F, did) if isinstance(s, dict) and s.get("date")}
+    shifts_list = [s for s in _read(SHIFTS_F, did) if isinstance(s, dict) and s.get("date")]
     if from_date:
         pickups = [p for p in pickups if p.get("pickup_date", "") >= from_date]
         exps = [e for e in exps if e.get("date", "") >= from_date]
+        shifts_list = [s for s in shifts_list if s.get("date", "") >= from_date]
     if to_date:
         pickups = [p for p in pickups if p.get("pickup_date", "") <= to_date]
         exps = [e for e in exps if e.get("date", "") <= to_date]
+        shifts_list = [s for s in shifts_list if s.get("date", "") <= to_date]
     pmap, emap = {}, {}
     for p in pickups:
         pmap.setdefault(p.get("pickup_date", ""), []).append(p)
     for e in exps:
         emap.setdefault(e.get("date", ""), []).append(e)
+    shifts = {s["date"]: s for s in shifts_list}
     days = []
-    for d in sorted(set(pmap) | set(emap)):
+    for d in sorted(set(pmap) | set(emap) | set(shifts)):
         dp = sorted(pmap.get(d, []), key=lambda x: x.get("pickup_time", ""))
         de = emap.get(d, [])
         t = period_totals(dp, profile, de)
         days.append({"date": d, "pickups": dp, "expenses": de, "shift": shifts.get(d), "totals": t})
     summary = period_totals(pickups, profile, exps)
+    summary["shift_summary"] = _summarize_shifts(shifts_list)
     return {"days": days, "summary": summary}
 
 
 @app.get("/api/report/csv")
 async def report_csv(request: Request, from_date: str = "", to_date: str = ""):
-    pickups = _read(PICKUPS_F, _auth(request))
+    did = _auth(request)
+    profile = _read_profile(did)
+    pickups = _read(PICKUPS_F, did)
+    exps = [e for e in _read(EXPENSES_F, did) if isinstance(e, dict)]
+    shifts = [s for s in _read(SHIFTS_F, did) if isinstance(s, dict)]
     if from_date:
         pickups = [p for p in pickups if p.get("pickup_date", "") >= from_date]
+        exps = [e for e in exps if e.get("date", "") >= from_date]
+        shifts = [s for s in shifts if s.get("date", "") >= from_date]
     if to_date:
         pickups = [p for p in pickups if p.get("pickup_date", "") <= to_date]
+        exps = [e for e in exps if e.get("date", "") <= to_date]
+        shifts = [s for s in shifts if s.get("date", "") <= to_date]
+
     buf = io.StringIO()
     w = csv.writer(buf)
+
+    # Section 1: Pickups
     w.writerow(["Date", "Time", "Street Address", "City", "Customer", "Phone", "Destination",
                 "Meter", "Payment", "Tip", "Tip Payment", "2nd Tip", "2nd Tip Payment", "Total"])
     for p in sorted(pickups, key=lambda x: (x.get("pickup_date", ""), x.get("pickup_time", ""))):
-        w.writerow([p.get("pickup_date", ""), p.get("pickup_time", ""), p.get("street_address", ""),
-                    p.get("city", ""), p.get("customer_name", ""), p.get("phone_number", ""),
-                    p.get("destination_address", ""), p.get("meter_total", 0), p.get("payment_method", ""),
-                    p.get("tip", 0), p.get("tip_payment_method", ""), p.get("tip2", 0),
-                    p.get("tip2_payment_method", ""), p.get("calculated_total", 0)])
+        w.writerow([
+            _csv_safe(p.get("pickup_date", "")), _csv_safe(p.get("pickup_time", "")),
+            _csv_safe(p.get("street_address", "")), _csv_safe(p.get("city", "")),
+            _csv_safe(p.get("customer_name", "")), _csv_safe(p.get("phone_number", "")),
+            _csv_safe(p.get("destination_address", "")), _safe_float(p.get("meter_total"), 0.0),
+            _csv_safe(p.get("payment_method", "")), _safe_float(p.get("tip"), 0.0),
+            _csv_safe(p.get("tip_payment_method", "")), _safe_float(p.get("tip2"), 0.0),
+            _csv_safe(p.get("tip2_payment_method", "")), _safe_float(p.get("calculated_total"), 0.0),
+        ])
+
+    # Section 2: Expenses
+    w.writerow([])
+    w.writerow(["EXPENSES"])
+    w.writerow(["Date", "Category", "Amount", "Notes"])
+    for e in sorted(exps, key=lambda x: (x.get("date", ""), x.get("created_at", ""))):
+        w.writerow([
+            _csv_safe(e.get("date", "")), _csv_safe(e.get("category", "")),
+            _safe_float(e.get("amount"), 0.0), _csv_safe(e.get("notes", "")),
+        ])
+
+    # Section 3: Shifts
+    w.writerow([])
+    w.writerow(["SHIFTS"])
+    w.writerow(["Date", "Start Time", "End Time", "Hours", "Odometer Start", "Odometer End", "Miles", "Notes"])
+    for s in sorted(shifts, key=lambda x: x.get("date", "")):
+        w.writerow([
+            _csv_safe(s.get("date", "")), _csv_safe(s.get("start_time", "")),
+            _csv_safe(s.get("end_time", "")), _shift_hours(s),
+            _safe_float(s.get("odometer_start"), 0.0), _safe_float(s.get("odometer_end"), 0.0),
+            _safe_float(s.get("miles"), 0.0), _csv_safe(s.get("notes", "")),
+        ])
+
+    # Section 4: Period Summary
+    summary = period_totals(pickups, profile, exps)
+    shift_sum = _summarize_shifts(shifts)
+    w.writerow([])
+    w.writerow(["SUMMARY"])
+    w.writerow(["Metric", "Value"])
+    for metric, val in [
+        ("Pay Mode", summary["pay_mode"]),
+        ("Pickups", summary["count"]),
+        ("Cash Meter", summary["meter_cash"]),
+        ("Credit Meter", summary["meter_credit"]),
+        ("Voucher Meter", summary["meter_voucher"]),
+        ("Cash Tips", summary["tip_cash"]),
+        ("Credit Tips", summary["tip_credit"]),
+        ("Voucher Tips", summary["tip_voucher"]),
+        ("Gross Fares", summary["grand_total"]),
+        ("Total Expenses", summary["expense_total"]),
+        ("Owed Driver", summary["owed_driver"]),
+        ("Driver Earnings", summary["driver_earnings"]),
+        ("Shift Hours", shift_sum["total_hours"]),
+        ("Shift Miles", shift_sum["total_miles"]),
+    ]:
+        w.writerow([metric, _csv_safe(val)])
+
     fname = f"taxilog_{from_date or 'all'}_to_{to_date or 'all'}.csv"
-    return StreamingResponse(io.BytesIO(buf.getvalue().encode()), media_type="text/csv",
+    return StreamingResponse(io.BytesIO(buf.getvalue().encode("utf-8")), media_type="text/csv",
                              headers={"Content-Disposition": f"attachment; filename={fname}"})
 
 
@@ -5077,24 +5181,96 @@ async def report_pdf(request: Request, from_date: str = "", to_date: str = ""):
     story = [
         Paragraph(f"TaxiLog Earnings Report — {driver_lbl}", styles["Heading1"]),
         Paragraph(f"Period: {period_lbl}", styles["BodyText"]),
-        Spacer(1, 10),
+        Spacer(1, 8),
     ]
+
+    # Period Summary Table
+    s = data["summary"]
+    sh_sum = s.get("shift_summary") or {}
+    sum_rows = [
+        ["Pickups", "Cash", "Credit", "Voucher", "Gross", "Expenses", "Owed", "Earnings"],
+        [
+            str(s["count"]),
+            f"${(s['meter_cash'] + s['tip_cash']):.2f}",
+            f"${(s['meter_credit'] + s['tip_credit']):.2f}",
+            f"${(s['meter_voucher'] + s['tip_voucher']):.2f}",
+            f"${s['grand_total']:.2f}",
+            f"${s['expense_total']:.2f}",
+            f"${s['owed_driver']:.2f}",
+            f"${s['driver_earnings']:.2f}",
+        ],
+    ]
+    sum_tbl = Table(sum_rows, colWidths=[0.65*inch, 0.8*inch, 0.8*inch, 0.8*inch, 0.85*inch, 0.85*inch, 0.85*inch, 0.9*inch])
+    sum_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1C1C1A")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#FDF8E6")),
+        ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+        ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+    ]))
+    story.append(sum_tbl)
+    if sh_sum.get("total_hours") or sh_sum.get("total_miles"):
+        story.append(Paragraph(
+            f"Shifts: {sh_sum.get('shift_count', 0)} logged | "
+            f"{sh_sum.get('total_hours', 0.0):.1f} hrs | {sh_sum.get('total_miles', 0.0):.1f} mi",
+            styles["BodyText"],
+        ))
+    story.append(Spacer(1, 10))
+
     for day in data["days"]:
         t = day["totals"]
         day_lbl = _xml_escape(str(day["date"]))
-        story.append(Paragraph(f"{day_lbl} — {t['count']} rides | Gross ${t['grand_total']:.2f} | Owed ${t['owed_driver']:.2f} | Earnings ${t['driver_earnings']:.2f}", styles["Heading3"]))
-        rows = [["Time", "From", "To", "Pay", "Meter", "Tip", "Total"]] + [
-            [p.get("pickup_time", ""), p.get("street_address", "")[:22], p.get("destination_address", "")[:22],
-             p.get("payment_method", "—"), f"${_safe_float(p.get('meter_total')):.2f}",
-             f"${(_safe_float(p.get('tip')) + _safe_float(p.get('tip2'))):.2f}",
-             f"${_safe_float(p.get('calculated_total')):.2f}"]
-            for p in day["pickups"]
-        ]
-        tbl = Table(rows, colWidths=[0.65*inch, 1.5*inch, 1.5*inch, 0.7*inch, 0.75*inch, 0.65*inch, 0.75*inch])
-        tbl.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1C1C1A")),
-                                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                                 ("GRID", (0, 0), (-1, -1), 0.3, colors.grey), ("FONTSIZE", (0, 0), (-1, -1), 7.5)]))
-        story.extend([tbl, Spacer(1, 8)])
+        story.append(Paragraph(
+            f"{day_lbl} — {t['count']} rides | Gross ${t['grand_total']:.2f} | "
+            f"Expenses ${t['expense_total']:.2f} | Owed ${t['owed_driver']:.2f} | Earnings ${t['driver_earnings']:.2f}",
+            styles["Heading3"],
+        ))
+        sh = day.get("shift")
+        if sh and (sh.get("start_time") or sh.get("end_time") or _safe_float(sh.get("miles")) > 0):
+            sh_parts = []
+            if sh.get("start_time") or sh.get("end_time"):
+                sh_parts.append(f"{sh.get('start_time') or '—'}–{sh.get('end_time') or '—'}")
+                hrs = _shift_hours(sh)
+                if hrs > 0:
+                    sh_parts.append(f"{hrs:.1f} hrs")
+            if _safe_float(sh.get("miles")) > 0:
+                sh_parts.append(f"{_safe_float(sh.get('miles')):.1f} mi")
+            if sh.get("notes"):
+                sh_parts.append(str(sh["notes"]))
+            story.append(Paragraph(f"Shift: {_xml_escape(' · '.join(sh_parts))}", styles["BodyText"]))
+
+        if day["pickups"]:
+            rows = [["Time", "From", "To", "Pay", "Meter", "Tip", "Total"]] + [
+                [p.get("pickup_time", ""), p.get("street_address", "")[:22], p.get("destination_address", "")[:22],
+                 p.get("payment_method", "—"), f"${_safe_float(p.get('meter_total')):.2f}",
+                 f"${(_safe_float(p.get('tip')) + _safe_float(p.get('tip2'))):.2f}",
+                 f"${_safe_float(p.get('calculated_total')):.2f}"]
+                for p in day["pickups"]
+            ]
+            tbl = Table(rows, colWidths=[0.65*inch, 1.5*inch, 1.5*inch, 0.7*inch, 0.75*inch, 0.65*inch, 0.75*inch])
+            tbl.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1C1C1A")),
+                                     ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                                     ("GRID", (0, 0), (-1, -1), 0.3, colors.grey), ("FONTSIZE", (0, 0), (-1, -1), 7.5)]))
+            story.extend([tbl, Spacer(1, 4)])
+
+        if day["expenses"]:
+            exp_rows = [["Expense Category", "Notes", "Amount"]] + [
+                [str(e.get("category") or "Other"), str(e.get("notes") or "—")[:48],
+                 f"-${_safe_float(e.get('amount')):.2f}"]
+                for e in day["expenses"]
+            ]
+            exp_tbl = Table(exp_rows, colWidths=[1.6*inch, 4.1*inch, 0.8*inch])
+            exp_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#FEF2F2")),
+                ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor("#B91C1C")),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#FECACA")),
+                ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+            ]))
+            story.extend([exp_tbl, Spacer(1, 4)])
+
+        story.append(Spacer(1, 6))
     doc.build(story)
     return _pdf_response(buf, f"earnings_report_{from_date or 'all'}_to_{to_date or 'all'}.pdf")
 
