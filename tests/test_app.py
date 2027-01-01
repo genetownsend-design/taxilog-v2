@@ -674,7 +674,16 @@ def test_password_reset_token_persisted_and_single_use(client):
     resp = client.post(f"/admin/driver/{did}/reset", follow_redirects=False)
     assert resp.status_code == 303
     location = resp.headers["location"]
-    assert "reset_url=" in location
+    assert location == "/admin"
+    assert "reset_url=" not in location
+    assert client.cookies.get("txl_reset_flash")
+
+    # Rendered once on /admin and cleared on subsequent refresh
+    admin_page = client.get("/admin")
+    assert admin_page.status_code == 200
+    assert "/reset-password?token=" in admin_page.text
+    admin_refresh = client.get("/admin")
+    assert "/reset-password?token=" not in admin_refresh.text
 
     # Token is persisted to disk (survives container restarts)
     tokens_file = main.DATA_DIR / "reset_tokens.json"
@@ -966,9 +975,9 @@ def test_session_revoked_on_deactivate_delete_and_password_change():
     assert driver_c1.get("/api/pickups").status_code == 200
     rst = admin_client.post(f"/admin/driver/{did}/reset", follow_redirects=False)
     assert rst.status_code == 303
-    from urllib.parse import parse_qs, urlparse
-    reset_url = parse_qs(urlparse(rst.headers["location"]).query)["reset_url"][0]
-    tok = parse_qs(urlparse(reset_url).query)["token"][0]
+    assert rst.headers["location"] == "/admin"
+    stored_tokens = main._read_reset_tokens()
+    tok = next(iter(stored_tokens.keys()))
     reset_client = TestClient(app)
     r_post = reset_client.post("/reset-password", data={
         "token": tok, "new_password": "resetpassword2", "new_password2": "resetpassword2",
@@ -1242,6 +1251,101 @@ def test_report_api_pdfs_and_backups_completeness(client):
     fpdf = client.get("/api/admin/fleet-report-pdf?from_date=2026-12-10&to_date=2026-12-12")
     assert fpdf.status_code == 200
     assert fpdf.content.startswith(b"%PDF")
+
+
+# ════════════════════════════════════════════════════════════════
+# 14. Medium-Priority Security Hardening Tests (#6, #7, #8, #10)
+# ════════════════════════════════════════════════════════════════
+
+def test_reset_flash_cookie_and_app_base_url(client, monkeypatch):
+    _create_user(client, "admin1", role="admin")
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "admin1")
+    monkeypatch.setenv("APP_BASE_URL", "https://taxilog.example.com/")
+
+    resp = client.post(f"/admin/driver/{did}/reset", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/admin"
+    assert "token=" not in resp.headers["location"]
+
+    page = client.get("/admin")
+    assert "https://taxilog.example.com/reset-password?token=" in page.text
+    # Cleared after single render
+    page2 = client.get("/admin")
+    assert "https://taxilog.example.com/reset-password?token=" not in page2.text
+
+
+def test_client_xss_hardening_and_gmaps_json_encoding(client, monkeypatch):
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    main._write(main.PROFILE_F, {"driver_name": "Driver", "pay_mode": "standard"}, did)
+    monkeypatch.setattr(main, "_GOOGLE_MAPS_KEY", 'abc";alert(1);//')
+
+    idx = client.get("/")
+    assert idx.status_code == 200
+    assert 'const GMAPS_KEY="abc\\";alert(1);//";' in idx.text
+
+    app_js = client.get("/static/js/app.js").text
+    assert ".replace(/'/g,'&#39;')" in app_js
+    assert 'data-action="delete-expense"' in app_js
+    assert "onclick=\"deleteExpense(" not in app_js
+    assert "escapeHtml(p.id)" in app_js
+
+
+def test_security_headers_and_hsts_gating(client):
+    # Plain HTTP local request gets safe headers without HSTS
+    r = client.get("/login")
+    assert r.status_code == 200
+    assert r.headers.get("x-content-type-options") == "nosniff"
+    assert r.headers.get("x-frame-options") == "DENY"
+    assert r.headers.get("referrer-policy") == "no-referrer"
+    csp = r.headers.get("content-security-policy", "")
+    assert "frame-ancestors 'none'" in csp
+    assert "object-src 'none'" in csp
+    assert "base-uri 'self'" in csp
+    assert "script-src" not in csp
+    assert "strict-transport-security" not in r.headers
+
+    # HTTPS (via X-Forwarded-Proto) includes HSTS
+    r_https = client.get("/login", headers={"X-Forwarded-Proto": "https"})
+    assert "max-age=" in r_https.headers.get("strict-transport-security", "")
+
+
+def test_bcrypt_72_byte_password_guard_keeps_6_char_minimum(client):
+    long_pw = "a" * 73
+    long_utf8_pw = "é" * 37  # 74 UTF-8 bytes despite 37 chars
+
+    # 6-char password still accepted on register
+    ok_reg = client.post("/register", data={
+        "username": "sixchar", "password": "abc123", "confirm": "abc123",
+    }, follow_redirects=False)
+    assert ok_reg.status_code == 303
+
+    # >72 byte password returns clean form error (not 500) on register
+    c2 = TestClient(app)
+    for pw in (long_pw, long_utf8_pw):
+        _sync_csrf(c2)
+        r = c2.post("/register", data={"username": "toolong", "password": pw, "confirm": pw})
+        assert r.status_code == 200
+        assert "72 bytes or fewer" in r.text
+
+    # >72 byte password on login returns clean invalid credentials (not 500)
+    _sync_csrf(c2)
+    r_login = c2.post("/login", data={"username": "sixchar", "password": long_pw})
+    assert r_login.status_code == 200
+    assert "Invalid username or password." in r_login.text
+
+    # >72 byte password on /api/change-password returns 400 (not 500)
+    _sync_csrf(client)
+    r_chg = client.post("/api/change-password", json={"current_password": "abc123", "new_password": long_pw})
+    assert r_chg.status_code == 400
+    assert "72 bytes" in r_chg.json()["detail"]
+
+    # Direct helper guard
+    with pytest.raises(ValueError, match="72 bytes"):
+        _hash_pw(long_pw)
+    assert main._check_pw(long_pw, _hash_pw("abc123")) is False
+
 
 
 

@@ -618,7 +618,7 @@ INDEX_HTML = r"""{% extends "base.html" %}
 {% endblock %}
 
 {% block extra_js %}
-<script>const GMAPS_KEY="{{ google_maps_key }}"; const IS_READONLY={{ 'true' if is_impersonating else 'false' }};</script>
+<script>const GMAPS_KEY={{ (google_maps_key or "") | tojson }}; const IS_READONLY={{ 'true' if is_impersonating else 'false' }};</script>
 <script>
   (function(){
     const local = localTodayISO();
@@ -1717,7 +1717,12 @@ function localTodayISO(){
 }
 
 function escapeHtml(s){
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '')
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
 }
 
 /* ── 12h <-> 24h conversion ──────────────────────────────────── */
@@ -2142,9 +2147,9 @@ function renderLog(pickups){
       + '<div class="pickup-right">'
         + '<div class="pickup-amt mono">' + fmt(p.calculated_total) + '</div>'
         + '<div class="pickup-actions">'
-          + (ro ? '' : '<button type="button" class="act-btn" data-action="edit" data-id="' + p.id + '">Edit</button>')
-          + (p.destination_address ? '<button type="button" class="act-btn" data-action="map" data-id="' + p.id + '">Map</button>' : '')
-          + (ro ? '' : '<button type="button" class="act-btn act-del" data-action="delete" data-id="' + p.id + '">Del</button>')
+          + (ro ? '' : '<button type="button" class="act-btn" data-action="edit" data-id="' + escapeHtml(p.id) + '">Edit</button>')
+          + (p.destination_address ? '<button type="button" class="act-btn" data-action="map" data-id="' + escapeHtml(p.id) + '">Map</button>' : '')
+          + (ro ? '' : '<button type="button" class="act-btn act-del" data-action="delete" data-id="' + escapeHtml(p.id) + '">Del</button>')
         + '</div>'
       + '</div>'
     + '</div>';
@@ -2219,11 +2224,11 @@ document.addEventListener('click', async e => {
   const action = btn.dataset.action;
   const id = btn.dataset.id;
   if(action === 'edit'){
-    const r = await fetch('/api/pickups/' + id);
+    const r = await fetch('/api/pickups/' + encodeURIComponent(id));
     if(r.ok) openPickupDrawer(await r.json());
     else showToast('Could not load pickup');
   } else if(action === 'map'){
-    const r = await fetch('/api/pickups/' + id);
+    const r = await fetch('/api/pickups/' + encodeURIComponent(id));
     if(!r.ok){ showToast('Could not load pickup'); return; }
     const p = await r.json();
     const orig = encodeURIComponent((p.street_address || '') + (p.city ? ', ' + p.city : ''));
@@ -2241,7 +2246,7 @@ document.addEventListener('click', async e => {
     openModal('mapModal');
   } else if(action === 'delete'){
     if(btn.classList.contains('armed')){
-      const r = await fetch('/api/pickups/' + id, {method:'DELETE'});
+      const r = await fetch('/api/pickups/' + encodeURIComponent(id), {method:'DELETE'});
       if(r.ok){ showToast('Pickup deleted'); loadDailyLog(); }
       else showToast('Error deleting pickup');
     } else {
@@ -2249,6 +2254,8 @@ document.addEventListener('click', async e => {
       btn.textContent = 'Confirm?';
       setTimeout(() => { if(btn.isConnected){ btn.classList.remove('armed'); btn.textContent = 'Del'; } }, 3500);
     }
+  } else if(action === 'delete-expense'){
+    await deleteExpense(id);
   }
 });
 
@@ -2279,7 +2286,7 @@ async function loadExpenses(){
       + (x.notes ? '<div class="muted" style="font-size:12px">' + escapeHtml(x.notes) + '</div>' : '') + '</div>'
       + '<div class="expense-item-right">'
         + '<span class="mono kpi-red" style="font-weight:700">' + fmt(x.amount) + '</span>'
-        + (ro ? '' : '<button type="button" class="act-btn act-del" onclick="deleteExpense(\'' + x.id + '\')">Del</button>')
+        + (ro ? '' : '<button type="button" class="act-btn act-del" data-action="delete-expense" data-id="' + escapeHtml(x.id) + '">Del</button>')
       + '</div>'
     + '</div>'
   ).join('');
@@ -2303,7 +2310,7 @@ async function submitExpense(e){
   } else showToast('Error adding expense');
 }
 async function deleteExpense(id){
-  const r = await fetch('/api/expenses/' + id, {method:'DELETE'});
+  const r = await fetch('/api/expenses/' + encodeURIComponent(id), {method:'DELETE'});
   if(r.ok){ showToast('Expense deleted'); loadExpenses(); loadDailyLog(); }
   else showToast('Error deleting expense');
 }
@@ -3587,12 +3594,26 @@ class AuthCtx:
     viewed_name: str
 
 
+_MAX_PW_BYTES = 72
+
+
+def _pw_too_long(password: str) -> bool:
+    return len((password or "").encode("utf-8")) > _MAX_PW_BYTES
+
+
 def _hash_pw(password: str) -> str:
-    return _bcrypt_lib.hashpw(password.encode(), _bcrypt_lib.gensalt()).decode()
+    if _pw_too_long(password):
+        raise ValueError("Password must be 72 bytes or fewer.")
+    return _bcrypt_lib.hashpw(password.encode("utf-8"), _bcrypt_lib.gensalt()).decode("utf-8")
 
 
 def _check_pw(password: str, hashed: str) -> bool:
-    return _bcrypt_lib.checkpw(password.encode(), hashed.encode())
+    if not password or _pw_too_long(password):
+        return False
+    try:
+        return _bcrypt_lib.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+    except ValueError:
+        return False
 
 
 def _gcs_client():
@@ -4058,9 +4079,43 @@ async def _verify_csrf(request: Request):
         raise HTTPException(403, "CSRF validation failed.")
 
 
-app = FastAPI(title="TaxiLog v2", dependencies=[Depends(_verify_csrf)])
+def _is_prod() -> bool:
+    return bool(os.environ.get("GCS_BUCKET") or os.environ.get("K_SERVICE"))
+
+
+def _base_url(request: Request) -> str:
+    configured = (os.environ.get("APP_BASE_URL") or "").strip().rstrip("/")
+    if configured:
+        return configured
+    return str(request.base_url).rstrip("/")
+
+
+_IS_PROD = _is_prod()
+app = FastAPI(
+    title="TaxiLog v2",
+    dependencies=[Depends(_verify_csrf)],
+    docs_url=None if _IS_PROD else "/docs",
+    redoc_url=None if _IS_PROD else "/redoc",
+    openapi_url=None if _IS_PROD else "/openapi.json",
+)
 app.mount("/static", StaticFiles(directory=str((BASE_DIR / "static").resolve())), name="static")
 templates = Jinja2Templates(directory=str((BASE_DIR / "templates").resolve()))
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+    )
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip().lower()
+    if _is_prod() or proto == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 @app.exception_handler(StorageError)
@@ -4171,6 +4226,8 @@ async def register_submit(request: Request, username: str = Form(...),
         return _tmpl("register.html", request, {"error": "Passwords do not match.", "is_first": len(users) == 0})
     if len(password) < 6:
         return _tmpl("register.html", request, {"error": "Password must be at least 6 characters.", "is_first": len(users) == 0})
+    if _pw_too_long(password):
+        return _tmpl("register.html", request, {"error": "Password must be 72 bytes or fewer.", "is_first": len(users) == 0})
     pw_hash = _hash_pw(password)
 
     def _mut(cur_users):
@@ -4211,6 +4268,8 @@ async def change_password(request: Request):
     cur_pw = str(body.get("current_password") or "")
     if len(new_pw) < 6:
         raise HTTPException(400, "New password must be at least 6 characters.")
+    if _pw_too_long(new_pw):
+        raise HTTPException(400, "New password must be 72 bytes or fewer.")
     new_hash = _hash_pw(new_pw)
 
     def _mut(users):
@@ -4243,7 +4302,7 @@ async def admin_reset_post(request: Request, username: str = Form(...)):
         return _tmpl("admin_reset.html", request, {"error": f"Username '{username}' not found.", "reset_url": None})
     token = _signer.dumps(user["id"], salt="password-reset")
     _store_reset_token(token, user["id"])
-    reset_url = str(request.base_url).rstrip("/") + f"/reset-password?token={token}"
+    reset_url = _base_url(request) + f"/reset-password?token={token}"
     return _tmpl("admin_reset.html", request, {"error": None, "reset_url": reset_url})
 
 
@@ -4274,6 +4333,8 @@ async def reset_password_post(request: Request, token: str = Form(...),
         return _tmpl("reset_password.html", request, {"error": "Link expired.", "token": "", "form_error": None})
     if len(new_password) < 6 or new_password != new_password2:
         return _tmpl("reset_password.html", request, {"error": None, "token": token, "form_error": "Passwords must match (min 6 chars)."})
+    if _pw_too_long(new_password):
+        return _tmpl("reset_password.html", request, {"error": None, "token": token, "form_error": "Password must be 72 bytes or fewer."})
     new_hash = _hash_pw(new_password)
 
     def _mut(users):
@@ -4311,6 +4372,8 @@ async def admin_register_submit(request: Request, username: str = Form(...), pas
         return _tmpl("admin_register.html", request, {"error": "Username is required."})
     if password != confirm or len(password) < 6:
         return _tmpl("admin_register.html", request, {"error": "Passwords must match (min 6 chars)."})
+    if _pw_too_long(password):
+        return _tmpl("admin_register.html", request, {"error": "Password must be 72 bytes or fewer."})
     pw_hash = _hash_pw(password)
 
     def _mut(users):
@@ -4377,13 +4440,24 @@ async def admin_dashboard(request: Request):
     gemini_src = "stored" if ai_settings.get("gemini_api_key_encrypted") else ("env" if os.environ.get("GEMINI_API_KEY") else "none")
     claude_mask = ("••••••••" + claude_k[-4:]) if len(claude_k) >= 4 else ("••••" if claude_k else "")
     gemini_mask = ("••••••••" + gemini_k[-4:]) if len(gemini_k) >= 4 else ("••••" if gemini_k else "")
-    return _tmpl("admin.html", request, {
+    reset_url = ""
+    reset_for = ""
+    flash_tok = request.cookies.get("txl_reset_flash")
+    if flash_tok:
+        try:
+            flash_data = _signer.loads(flash_tok, salt="reset-flash", max_age=120)
+            if isinstance(flash_data, dict):
+                reset_url = str(flash_data.get("reset_url") or "")
+                reset_for = str(flash_data.get("reset_for") or "")
+        except Exception:
+            pass
+    resp = _tmpl("admin.html", request, {
         "active_drivers": active_drivers, "inactive_drivers": inactive_drivers, "admins": admins,
         "current_user_id": ctx.user_id, "today_str": today_str, "today_rows": today_rows,
         "fleet_today": fleet_today, "msg": request.query_params.get("msg"),
         "msg_type": request.query_params.get("msg_type", "ok"),
-        "reset_url": request.query_params.get("reset_url", ""),
-        "reset_for": request.query_params.get("reset_for", ""),
+        "reset_url": reset_url,
+        "reset_for": reset_for,
         "ai_provider": _get_active_ai_provider(),
         "has_claude_key": has_claude,
         "claude_key_source": claude_src,
@@ -4393,6 +4467,9 @@ async def admin_dashboard(request: Request):
         "gemini_key_masked": gemini_mask,
         **_ctx_tmpl(ctx)
     })
+    if flash_tok:
+        resp.delete_cookie("txl_reset_flash")
+    return resp
 
 
 @app.post("/admin/ai-settings")
@@ -4448,6 +4525,8 @@ async def admin_create_admin(request: Request, username: str = Form(...),
     username = username.strip()
     if not username or len(password) < 6 or password != confirm:
         return RedirectResponse("/admin?msg=Invalid+credentials&msg_type=err", status_code=303)
+    if _pw_too_long(password):
+        return RedirectResponse("/admin?msg=Password+must+be+72+bytes+or+fewer&msg_type=err", status_code=303)
     pw_hash = _hash_pw(password)
 
     def _mut(users):
@@ -4472,8 +4551,12 @@ async def admin_driver_reset(driver_id: str, request: Request):
         raise HTTPException(404, "Driver not found")
     token = _signer.dumps(user["id"], salt="password-reset")
     _store_reset_token(token, user["id"])
-    reset_url = str(request.base_url).rstrip("/") + f"/reset-password?token={token}"
-    return RedirectResponse(f"/admin?reset_url={quote(reset_url)}&reset_for={quote(user['username'])}", status_code=303)
+    reset_url = _base_url(request) + f"/reset-password?token={token}"
+    flash_val = _signer.dumps({"reset_url": reset_url, "reset_for": user["username"]}, salt="reset-flash")
+    resp = RedirectResponse("/admin", status_code=303)
+    resp.set_cookie("txl_reset_flash", flash_val, max_age=120,
+                    httponly=True, samesite="lax", secure=bool(_GCS_BUCKET))
+    return resp
 
 
 @app.post("/admin/view/{driver_id}")
