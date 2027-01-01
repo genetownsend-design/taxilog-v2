@@ -1347,6 +1347,161 @@ def test_bcrypt_72_byte_password_guard_keeps_6_char_minimum(client):
     assert main._check_pw(long_pw, _hash_pw("abc123")) is False
 
 
+# ════════════════════════════════════════════════════════════════
+# 15. Effective-Dated Pay History Tests
+# ════════════════════════════════════════════════════════════════
+
+def test_pay_history_preserves_past_reports_and_handles_mixed_periods(client):
+    did = _create_user(client, "driver1", role="driver")
+    _create_user(client, "admin1", role="admin")
+    _login(client, "driver1")
+
+    # Start on legacy profile (no pay_history yet) in standard mode
+    main._write(main.PROFILE_F, {"driver_name": "Driver One", "pay_mode": "standard"}, did)
+
+    # Record a ride in Dec 2026 (standard): credit meter 100, credit tip 10 -> owed = 50 + 10 = 60, earnings = 60
+    # Record a ride in Jan 2027 (will be gate $120): credit meter 100, cash meter 60, credit tip 10 -> owed = 50 + 10 - 120 = -60, earnings = -60 + 60 = 0
+    # Record a ride in Feb 2027 (will be commission 40%): credit meter 100, credit tip 10 -> owed = 60 + 10 = 70, earnings = 70
+    # Plus an expense-only day on 2027-01-15 of $25
+    main._write(main.PICKUPS_F, [
+        {
+            "id": "p_dec", "pickup_date": "2026-12-20", "pickup_time": "10:00",
+            "street_address": "A", "destination_address": "B",
+            "meter_total": 100.0, "payment_method": "Credit", "tip": 10.0,
+            "tip_payment_method": "Credit", "calculated_total": 110.0,
+        },
+        {
+            "id": "p_jan1", "pickup_date": "2027-01-10", "pickup_time": "10:00",
+            "street_address": "A", "destination_address": "B",
+            "meter_total": 100.0, "payment_method": "Credit", "tip": 10.0,
+            "tip_payment_method": "Credit", "calculated_total": 110.0,
+        },
+        {
+            "id": "p_jan2", "pickup_date": "2027-01-10", "pickup_time": "11:00",
+            "street_address": "C", "destination_address": "D",
+            "meter_total": 60.0, "payment_method": "Cash", "tip": 0.0,
+            "tip_payment_method": "", "calculated_total": 60.0,
+        },
+        {
+            "id": "p_feb", "pickup_date": "2027-02-05", "pickup_time": "10:00",
+            "street_address": "E", "destination_address": "F",
+            "meter_total": 100.0, "payment_method": "Credit", "tip": 10.0,
+            "tip_payment_method": "Credit", "calculated_total": 110.0,
+        },
+    ], did)
+    main._write(main.EXPENSES_F, [
+        {"id": "e_jan", "date": "2027-01-15", "category": "Fuel", "amount": 25.0},
+    ], did)
+
+    # Switch to Gate $120 effective 2027-01-01 (automatically locks prior standard as 0000-01-01)
+    r1 = client.post("/setup", data={
+        "driver_name": "Driver One", "pay_mode": "gate", "gate_fee": "120", "effective_date": "2027-01-01",
+    }, follow_redirects=False)
+    assert r1.status_code == 303
+
+    # Fix a typo on same effective_date (130 -> 120) should not duplicate entry
+    client.post("/setup", data={
+        "driver_name": "Driver One", "pay_mode": "gate", "gate_fee": "130", "effective_date": "2027-01-01",
+    }, follow_redirects=False)
+    client.post("/setup", data={
+        "driver_name": "Driver One", "pay_mode": "gate", "gate_fee": "120", "effective_date": "2027-01-01",
+    }, follow_redirects=False)
+
+    # Switch to Commission 40% effective 2027-02-01
+    r2 = client.post("/setup", data={
+        "driver_name": "Driver One", "pay_mode": "commission", "company_pct": "40", "effective_date": "2027-02-01",
+    }, follow_redirects=False)
+    assert r2.status_code == 303
+
+    # Non-pay edit (vehicle update) leaves pay_history intact
+    r3 = client.post("/setup", data={
+        "driver_name": "Driver One", "vehicle": "Cab #99",
+        "pay_mode": "commission", "company_pct": "40", "effective_date": "2027-03-01",
+    }, follow_redirects=False)
+    assert r3.status_code == 303
+
+    prof = main._read_profile(did)
+    assert [h["effective_date"] for h in prof["pay_history"]] == ["0000-01-01", "2027-01-01", "2027-02-01"]
+    assert prof["pay_mode"] == "commission" and prof["company_pct"] == 40.0
+
+    # Daily totals reflect the mode active on each specific date (including a 0-pickup date)
+    dec_t = client.get("/api/daily-totals?date=2026-12-20").json()
+    assert dec_t["pay_mode"] == "standard"
+    assert dec_t["owed_driver"] == 60.0 and dec_t["driver_earnings"] == 60.0
+
+    jan_t = client.get("/api/daily-totals?date=2027-01-10").json()
+    assert jan_t["pay_mode"] == "gate"
+    assert jan_t["owed_driver"] == -60.0 and jan_t["driver_earnings"] == 0.0
+
+    jan_empty = client.get("/api/daily-totals?date=2027-01-12").json()
+    assert jan_empty["pay_mode"] == "gate" and jan_empty["owed_driver"] == 0.0
+
+    feb_t = client.get("/api/daily-totals?date=2027-02-05").json()
+    assert feb_t["pay_mode"] == "commission"
+    assert feb_t["owed_driver"] == 70.0 and feb_t["driver_earnings"] == 70.0
+
+    # Full report across all 3 modes sums each day accurately and subtracts the expense-only day once
+    rpt = client.get("/api/report?from_date=2026-12-01&to_date=2027-02-28").json()
+    assert rpt["summary"]["pay_mode"] == "mixed"
+    assert rpt["summary"]["owed_driver"] == 70.0          # 60 + (-60) + 70
+    assert rpt["summary"]["expense_total"] == 25.0
+    assert rpt["summary"]["driver_earnings"] == 105.0     # (60 + 0 + 70) - 25
+
+    # CSV and Fleet report match the exact same historical math
+    csv_text = client.get("/api/report/csv?from_date=2026-12-01&to_date=2027-02-28").text
+    assert "Pay Mode,mixed" in csv_text
+    assert "Driver Earnings,105.0" in csv_text
+
+    # Setup page displays Pay Rate History and allows deleting an entry
+    setup_html = client.get("/setup").text
+    assert "Pay Rate History" in setup_html
+    assert "2027-01-01" in setup_html and "2027-02-01" in setup_html
+
+    del_r = client.post("/setup/pay-history/delete", data={"effective_date": "2027-02-01"}, follow_redirects=False)
+    assert del_r.status_code == 303
+    prof_after = main._read_profile(did)
+    assert [h["effective_date"] for h in prof_after["pay_history"]] == ["0000-01-01", "2027-01-01"]
+    assert prof_after["pay_mode"] == "gate" and prof_after["gate_fee"] == 120.0
+
+    # Fleet report uses per-day historical rates
+    _login(client, "admin1")
+    fr = client.get("/api/admin/fleet-report?from_date=2026-12-01&to_date=2027-01-31").json()
+    assert fr["summary"]["owed_driver"] == 0.0        # 60 + (-60)
+    assert fr["summary"]["driver_earnings"] == 35.0   # (60 + 0) - 25
+
+
+def test_debrief_cache_preserved_when_future_rate_changes(client):
+    did = _create_user(client, "driver1", role="driver")
+    _login(client, "driver1")
+    _write_ai_settings({"provider": "gemini", "gemini_api_key_encrypted": _encrypt_key("gem-key")})
+    main._write(main.PROFILE_F, {"driver_name": "Driver One", "pay_mode": "standard"}, did)
+    main._write(main.PICKUPS_F, [{
+        "id": "p1", "pickup_date": "2026-12-10", "pickup_time": "10:00",
+        "street_address": "1st St", "destination_address": "Airport",
+        "meter_total": 80.0, "payment_method": "Credit", "tip": 10.0,
+        "tip_payment_method": "Credit", "calculated_total": 90.0,
+    }], did)
+
+    with patch("main.ask_ai", return_value="Dec debrief"):
+        r1 = client.get("/api/debrief?period=day&local_date=2026-12-10")
+        assert r1.status_code == 200 and r1.json()["cached"] is False
+
+        # Add a new pay rate starting 2027-01-01 -> Dec 2026 debrief cache stays valid!
+        client.post("/setup", data={
+            "driver_name": "Driver One", "pay_mode": "owner", "effective_date": "2027-01-01",
+        }, follow_redirects=False)
+        r2 = client.get("/api/debrief?period=day&local_date=2026-12-10")
+        assert r2.status_code == 200 and r2.json()["cached"] is True
+
+        # Backdate a rate change to 2026-12-01 -> Dec 2026 debrief cache invalidates!
+        client.post("/setup", data={
+            "driver_name": "Driver One", "pay_mode": "commission", "company_pct": "30", "effective_date": "2026-12-01",
+        }, follow_redirects=False)
+        r3 = client.get("/api/debrief?period=day&local_date=2026-12-10")
+        assert r3.status_code == 200 and r3.json()["cached"] is False
+
+
+
 
 
 

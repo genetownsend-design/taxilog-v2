@@ -734,6 +734,14 @@ SETUP_HTML = r"""{% extends "base.html" %}
         </div>
         <div id="payModeExplain" class="formula-box mono"></div>
 
+        {% if profile %}
+        <div class="field-group mt-4">
+          <label class="field-label">Effective Date (if changing pay mode or rate)</label>
+          <input type="date" name="effective_date" id="pay_effective_date" class="field-input mono" style="max-width:220px">
+          <span class="panel-hint">Past dates keep their original pay settings. Unchanged if you only edit profile details.</span>
+        </div>
+        {% endif %}
+
         <div class="field-group mt-4">
           <label class="field-label">Common Places &amp; Shorthand (Quick Entry)</label>
           <textarea name="places" class="field-input mono" rows="4" placeholder="what you say = what goes in the address field">{{ profile.places if profile and profile.places else '' }}</textarea>
@@ -742,6 +750,43 @@ SETUP_HTML = r"""{% extends "base.html" %}
       </form>
     </div>
   </section>
+
+  {% if pay_history %}
+  <section class="panel">
+    <div class="panel-header">
+      <div class="panel-title">Pay Rate History</div>
+      <span class="panel-hint">Effective-dated rates used for reports</span>
+    </div>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead><tr><th>Effective Date</th><th>Mode</th><th>Rate</th>{% if pay_history|length > 1 %}<th class="num">Action</th>{% endif %}</tr></thead>
+        <tbody>
+        {% for h in pay_history %}
+        <tr>
+          <td class="mono">{{ 'Initial' if h.effective_date == '0000-01-01' else h.effective_date }}</td>
+          <td><strong>{{ h.pay_mode|capitalize }}</strong></td>
+          <td class="mono">
+            {% if h.pay_mode == 'gate' %}${{ "%.2f"|format(h.gate_fee or 0) }}/day
+            {% elif h.pay_mode == 'commission' %}{{ "%.1f"|format(h.company_pct if h.company_pct is not none else 50) }}% company
+            {% elif h.pay_mode == 'owner' %}100% driver
+            {% else %}50/50 split{% endif %}
+          </td>
+          {% if pay_history|length > 1 %}
+          <td class="num">
+            <form action="/setup/pay-history/delete" method="post" style="margin:0;display:inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="effective_date" value="{{ h.effective_date }}">
+              <button type="submit" class="act-btn act-del">Remove</button>
+            </form>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
 
   <section class="panel">
     <div class="panel-header">
@@ -789,6 +834,10 @@ function togglePayFields(){
   document.getElementById('payModeExplain').textContent = _explains[mode] || '';
 }
 togglePayFields();
+(function(){
+  const eff = document.getElementById('pay_effective_date');
+  if(eff && !eff.value && typeof localTodayISO === 'function') eff.value = localTodayISO();
+})();
 
 async function changePw(e){
   e.preventDefault();
@@ -2159,6 +2208,10 @@ function renderLog(pickups){
 function renderTotals(t){
   if(!t) return;
   const set = (id, val) => { const e = document.getElementById(id); if(e) e.textContent = val; };
+  if(t.pay_mode){
+    const modeNames = {standard:'Standard', gate:'Gate', commission:'Commission', owner:'Owner', mixed:'Mixed'};
+    set('payModePill', modeNames[t.pay_mode] || t.pay_mode);
+  }
   set('kpiEarnings', fmt(t.driver_earnings !== undefined ? t.driver_earnings : t.owed_driver));
   set('kpiOwed', fmt(t.owed_driver));
   styleOwedCard(t.owed_driver);
@@ -2407,7 +2460,8 @@ async function generateReport(){
   const data = await (await fetch('/api/report?' + p)).json();
   const out = document.getElementById('reportOutput');
   if(!data.days || !data.days.length){ out.innerHTML = '<p class="empty-msg">No data for this date range.</p>'; return; }
-  const modeLabels = {standard:'Standard Split', gate:'Flat Gate Fee', commission:'Commission Split', owner:'Owner-Operator'};
+  const modeLabels = {standard:'Standard Split', gate:'Flat Gate Fee', commission:'Commission Split', owner:'Owner-Operator', mixed:'Mixed Rates'};
+  const showDayMode = data.summary && data.summary.pay_mode === 'mixed';
   const dayBlocks = data.days.map(day => {
     const rows = day.pickups.map(p =>
       '<tr><td class="mono">' + escapeHtml(to12h(p.pickup_time)) + '</td>'
@@ -2437,7 +2491,7 @@ async function generateReport(){
       ? '<div class="table-scroll"><table class="data-table"><thead><tr><th>Time</th><th>From</th><th>To</th><th>Customer</th><th class="num">Meter</th><th>Pay</th><th class="num">Tip</th><th class="num">Total</th></tr></thead><tbody>' + rows + expRows + '</tbody></table></div>'
       : '';
     return '<div class="report-day">'
-      + '<div class="report-day-hdr"><span class="mono">' + day.date + '</span><span class="mono">' + t.count + ' rides · ' + fmt(t.grand_total) + '</span></div>'
+      + '<div class="report-day-hdr"><span class="mono">' + day.date + (showDayMode && t.pay_mode ? ' · ' + escapeHtml(modeLabels[t.pay_mode] || t.pay_mode) : '') + '</span><span class="mono">' + t.count + ' rides · ' + fmt(t.grand_total) + '</span></div>'
       + shiftBar
       + tableBlock
       + '<div class="report-day-foot mono"><span>Cash ' + fmt(t.meter_cash) + '</span><span>Credit ' + fmt(t.meter_credit) + '</span><span>Voucher ' + fmt(t.meter_voucher) + '</span>' + (t.expense_total > 0 ? '<span class="kpi-red">Exp -' + fmt(t.expense_total) + '</span>' : '') + '<strong>Owed ' + fmt(t.owed_driver) + '</strong><strong class="kpi-green">Earnings ' + fmt(t.driver_earnings) + '</strong></div>'
@@ -3942,20 +3996,117 @@ def day_totals(recs, profile=None):
     return result
 
 
-def period_totals(pickups: list, profile: Optional[dict], expenses: Optional[list] = None) -> dict:
-    """Compute aggregated totals across one or more days (properly applying daily gate fees per worked day)."""
+_BASELINE_EFFECTIVE_DATE = "0000-01-01"
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _norm_opt_float(v) -> Optional[float]:
+    if v in (None, ""):
+        return None
+    return round(_safe_float(v, 0.0), 2)
+
+
+def _clean_pay_entry(entry: dict) -> Optional[dict]:
+    if not isinstance(entry, dict):
+        return None
+    eff = str(entry.get("effective_date") or "").strip()
+    if not _ISO_DATE_RE.match(eff):
+        return None
+    mode = str(entry.get("pay_mode") or "standard").strip().lower()
+    if mode not in _VALID_PAY_MODES:
+        mode = "standard"
+    return {
+        "effective_date": eff,
+        "pay_mode": mode,
+        "gate_fee": _norm_opt_float(entry.get("gate_fee")) if mode == "gate" else None,
+        "company_pct": _norm_opt_float(entry.get("company_pct")) if mode == "commission" else None,
+    }
+
+
+def _normalized_pay_history(profile: Optional[dict]) -> list:
     prof = profile or {}
-    t = day_totals(pickups, prof)
-    if prof.get("pay_mode", "standard") == "gate" and pickups:
-        pmap = {}
-        for p in pickups:
-            pmap.setdefault(p.get("pickup_date", ""), []).append(p)
-        t["owed_driver"] = round(sum(day_totals(dp, prof)["owed_driver"] for dp in pmap.values()), 2)
+    raw = prof.get("pay_history")
+    if not isinstance(raw, list) or not raw:
+        return []
+    by_date = {}
+    for item in raw:
+        cleaned = _clean_pay_entry(item)
+        if cleaned:
+            by_date[cleaned["effective_date"]] = cleaned
+    return [by_date[d] for d in sorted(by_date)]
+
+
+def _extract_pay_settings(rec: Optional[dict]) -> dict:
+    r = rec or {}
+    mode = str(r.get("pay_mode") or "standard").strip().lower()
+    if mode not in _VALID_PAY_MODES:
+        mode = "standard"
+    return {
+        "pay_mode": mode,
+        "gate_fee": _norm_opt_float(r.get("gate_fee")) if mode == "gate" else None,
+        "company_pct": _norm_opt_float(r.get("company_pct")) if mode == "commission" else None,
+    }
+
+
+def _pay_settings_for_date(profile: Optional[dict], day_str: Optional[str] = None) -> dict:
+    prof = profile or {}
+    hist = _normalized_pay_history(prof)
+    if not hist:
+        return _extract_pay_settings(prof)
+    if not day_str or not _ISO_DATE_RE.match(str(day_str).strip()):
+        return _extract_pay_settings(hist[-1])
+    target = str(day_str).strip()
+    chosen = hist[0]
+    for ent in hist:
+        if ent["effective_date"] <= target:
+            chosen = ent
+        else:
+            break
+    return _extract_pay_settings(chosen)
+
+
+def period_totals(pickups: list, profile: Optional[dict], expenses: Optional[list] = None,
+                  as_of_date: Optional[str] = None) -> dict:
+    """Compute aggregated totals across one or more days using each day's effective pay settings."""
+    prof = profile or {}
     exp_tot = round(sum(_safe_float(e.get("amount"), 0.0) for e in (expenses or []) if isinstance(e, dict)), 2)
+
+    if not pickups:
+        day_prof = _pay_settings_for_date(prof, as_of_date)
+        t = day_totals([], day_prof)
+        t["expense_total"] = exp_tot
+        t["net_earnings"] = round(t["owed_driver"] - exp_tot, 2)
+        t["driver_earnings"] = driver_earnings_amount(t, day_prof, exp_tot)
+        t["pay_mode"] = day_prof.get("pay_mode", "standard")
+        return t
+
+    pmap = {}
+    for p in pickups:
+        pmap.setdefault(p.get("pickup_date", "") or (as_of_date or ""), []).append(p)
+
+    agg = {"meter_cash": 0.0, "meter_credit": 0.0, "meter_voucher": 0.0,
+           "tip_cash": 0.0, "tip_credit": 0.0, "tip_voucher": 0.0,
+           "grand_total": 0.0, "count": 0, "owed_driver": 0.0}
+    pre_exp_earnings = 0.0
+    modes_seen = []
+
+    for d in sorted(pmap):
+        day_prof = _pay_settings_for_date(prof, d or as_of_date)
+        dt = day_totals(pmap[d], day_prof)
+        for k in ("meter_cash", "meter_credit", "meter_voucher",
+                  "tip_cash", "tip_credit", "tip_voucher", "grand_total", "owed_driver"):
+            agg[k] += dt[k]
+        agg["count"] += dt["count"]
+        pre_exp_earnings += driver_earnings_amount(dt, day_prof, 0.0)
+        m = day_prof.get("pay_mode", "standard")
+        if m not in modes_seen:
+            modes_seen.append(m)
+
+    t = {k: (round(v, 2) if k != "count" else v) for k, v in agg.items()}
     t["expense_total"] = exp_tot
     t["net_earnings"] = round(t["owed_driver"] - exp_tot, 2)
-    t["driver_earnings"] = driver_earnings_amount(t, prof, exp_tot)
-    t["pay_mode"] = prof.get("pay_mode", "standard")
+    t["driver_earnings"] = round(pre_exp_earnings - exp_tot, 2)
+    t["pay_mode"] = modes_seen[0] if len(modes_seen) == 1 else "mixed"
     return t
 
 
@@ -4848,13 +4999,19 @@ async def setup_page(request: Request):
         return RedirectResponse("/login", status_code=303)
     if ctx.is_impersonating:
         return RedirectResponse("/", status_code=303)
-    return _tmpl("setup.html", request, {"profile": _read_profile(ctx.effective_id), **_ctx_tmpl(ctx)})
+    prof = _read_profile(ctx.effective_id)
+    return _tmpl("setup.html", request, {
+        "profile": prof,
+        "pay_history": _normalized_pay_history(prof),
+        **_ctx_tmpl(ctx),
+    })
 
 
 @app.post("/setup")
 async def save_profile(request: Request, driver_name: str = Form(...), vehicle: str = Form(""),
                        phone: str = Form(""), pay_mode: str = Form("standard"),
-                       gate_fee: str = Form(""), company_pct: str = Form(""), places: str = Form("")):
+                       gate_fee: str = Form(""), company_pct: str = Form(""),
+                       places: str = Form(""), effective_date: str = Form("")):
     ctx = _get_auth_ctx(request)
     if not ctx:
         return RedirectResponse("/login", status_code=303)
@@ -4869,12 +5026,72 @@ async def save_profile(request: Request, driver_name: str = Form(...), vehicle: 
         parsed_pct = _money(company_pct.strip(), field_name="company_pct")
         if parsed_pct > 100:
             raise HTTPException(400, "Invalid company_pct: must be between 0 and 100.")
-    _write(PROFILE_F, {
+    eff = effective_date.strip()
+    if eff:
+        try:
+            date.fromisoformat(eff)
+        except ValueError:
+            raise HTTPException(400, "Invalid effective_date: expected YYYY-MM-DD.")
+    else:
+        eff = date.today().isoformat()
+
+    existing = _read_profile(ctx.effective_id) or {}
+    new_pay = _extract_pay_settings({"pay_mode": mode, "gate_fee": parsed_gate, "company_pct": parsed_pct})
+    hist = _normalized_pay_history(existing)
+
+    if not existing:
+        hist = [{"effective_date": _BASELINE_EFFECTIVE_DATE, **new_pay}]
+    else:
+        cur_pay = _extract_pay_settings(hist[-1] if hist else existing)
+        if new_pay != cur_pay:
+            has_pickups = bool(_read(PICKUPS_F, ctx.effective_id))
+            if not hist:
+                if has_pickups:
+                    hist = [
+                        {"effective_date": _BASELINE_EFFECTIVE_DATE, **cur_pay},
+                        {"effective_date": eff, **new_pay},
+                    ]
+                else:
+                    hist = [{"effective_date": _BASELINE_EFFECTIVE_DATE, **new_pay}]
+            elif not has_pickups and len(hist) == 1 and hist[0]["effective_date"] == _BASELINE_EFFECTIVE_DATE:
+                hist = [{"effective_date": _BASELINE_EFFECTIVE_DATE, **new_pay}]
+            else:
+                by_date = {h["effective_date"]: h for h in hist}
+                by_date[eff] = {"effective_date": eff, **new_pay}
+                hist = [by_date[d] for d in sorted(by_date)]
+
+    latest = _extract_pay_settings(hist[-1]) if hist else new_pay
+    profile_doc = {
         "driver_name": driver_name.strip(), "vehicle": vehicle.strip(), "phone": phone.strip(),
-        "pay_mode": mode, "gate_fee": parsed_gate, "company_pct": parsed_pct,
+        "pay_mode": latest["pay_mode"], "gate_fee": latest["gate_fee"], "company_pct": latest["company_pct"],
         "places": places.strip(),
-    }, ctx.effective_id)
+    }
+    if hist:
+        profile_doc["pay_history"] = hist
+    _write(PROFILE_F, profile_doc, ctx.effective_id)
     return RedirectResponse("/", status_code=303)
+
+
+@app.post("/setup/pay-history/delete")
+async def delete_pay_history_entry(request: Request, effective_date: str = Form(...)):
+    ctx = _get_auth_ctx(request)
+    if not ctx:
+        return RedirectResponse("/login", status_code=303)
+    if ctx.is_impersonating:
+        return RedirectResponse("/", status_code=303)
+    eff = effective_date.strip()
+    existing = _read_profile(ctx.effective_id) or {}
+    hist = _normalized_pay_history(existing)
+    if len(hist) > 1:
+        remaining = [h for h in hist if h["effective_date"] != eff]
+        if remaining and len(remaining) != len(hist):
+            latest = _extract_pay_settings(remaining[-1])
+            existing["pay_history"] = remaining
+            existing["pay_mode"] = latest["pay_mode"]
+            existing["gate_fee"] = latest["gate_fee"]
+            existing["company_pct"] = latest["company_pct"]
+            _write(PROFILE_F, existing, ctx.effective_id)
+    return RedirectResponse("/setup", status_code=303)
 
 
 @app.get("/debrief", response_class=HTMLResponse)
@@ -5120,7 +5337,7 @@ async def daily_totals_api(request: Request, date: Optional[str] = None):
     if date:
         pickups = [p for p in pickups if p.get("pickup_date") == date]
         exps = [e for e in exps if e.get("date") == date]
-    return period_totals(pickups, profile, exps)
+    return period_totals(pickups, profile, exps, as_of_date=date)
 
 
 def _csv_safe(v):
@@ -5157,9 +5374,9 @@ async def report_api(request: Request, from_date: str = "", to_date: str = ""):
     for d in sorted(set(pmap) | set(emap) | set(shifts)):
         dp = sorted(pmap.get(d, []), key=lambda x: x.get("pickup_time", ""))
         de = emap.get(d, [])
-        t = period_totals(dp, profile, de)
+        t = period_totals(dp, profile, de, as_of_date=d)
         days.append({"date": d, "pickups": dp, "expenses": de, "shift": shifts.get(d), "totals": t})
-    summary = period_totals(pickups, profile, exps)
+    summary = period_totals(pickups, profile, exps, as_of_date=to_date or None)
     summary["shift_summary"] = _summarize_shifts(shifts_list)
     return {"days": days, "summary": summary}
 
@@ -5432,11 +5649,8 @@ async def debrief_api(request: Request, period: str = "day", start: str = "", en
     shifts = [x for x in _read(SHIFTS_F, did) if isinstance(x, dict) and s <= x.get("date", "") <= e]
     profile = _read_profile(did) or {}
     active_model = _get_active_model_name("debrief")
-    pay_sig = {
-        "pay_mode": profile.get("pay_mode", "standard"),
-        "gate_fee": profile.get("gate_fee"),
-        "company_pct": profile.get("company_pct"),
-    }
+    pickup_dates = sorted({p.get("pickup_date", "") for p in pickups})
+    pay_sig = {d: _pay_settings_for_date(profile, d) for d in pickup_dates}
     cache_key = f"{period}:{s}:{e}"
     phash = hashlib.sha256(json.dumps({
         "pickups": pickups, "expenses": exps, "shifts": shifts,
